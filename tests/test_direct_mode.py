@@ -95,7 +95,7 @@ def test_direct_guided_falls_back_to_pairing_prompts():
     with patch('adb_wifi_connect.flow.is_device_connected',
                return_value=None), \
          patch('adb_wifi_connect.flow.discover_connection_port',
-               return_value=(None, None)), \
+               return_value=(None, None)) as browse, \
          patch('adb_wifi_connect.flow.scan_for_adb_port',
                return_value=None), \
          patch('adb_wifi_connect.flow.ask_pairing_code',
@@ -110,6 +110,7 @@ def test_direct_guided_falls_back_to_pairing_prompts():
                return_value=True):
         result = direct_connect("1.2.3.4")
     assert result == "1.2.3.4:41234"
+    browse.assert_called_once_with(timeout=8, ip="1.2.3.4")
     mock_code.assert_called_once_with(allow_empty=True)
     mock_pport.assert_called_once()
     mock_pair.assert_called_once_with("1.2.3.4", 37000, "123456")

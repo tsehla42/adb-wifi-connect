@@ -5,6 +5,7 @@ import queue
 from unittest.mock import patch, MagicMock, call
 import threading
 import io
+import pytest
 
 
 def test_discover_all_phones_empty():
@@ -320,6 +321,38 @@ def test_select_devices_noninteractive_single_number():
         from adb_wifi_connect.connect import select_devices
         result = select_devices(devices, is_tty=False)
     assert result == [1]
+
+
+@pytest.mark.parametrize("choice, expected", [
+    ("2", ["10.0.0.1:5555", "10.0.0.2:5555"]),
+    ("", ["10.0.0.1:5555"]),
+])
+def test_keyboard_fallback_keeps_live_phone(choice, expected):
+    devices = [("10.0.0.1", "A", True), ("10.0.0.2", "B", False)]
+    with patch.dict(sys.modules, {"curses": None}), \
+         patch("sys.argv", ["awc", "--skip-pair"]), \
+         patch("sys.stdin.isatty", return_value=True), \
+         patch("builtins.input", return_value=choice), \
+         patch("adb_wifi_connect.cli.discover_all_phones", return_value=devices), \
+         patch("adb_wifi_connect.adb.warm_adb"), \
+         patch("adb_wifi_connect.adb.read_identity", return_value=None), \
+         patch("adb_wifi_connect.adb.run_adb_disconnect") as disconnect, \
+         patch("adb_wifi_connect.cli.connect_single_device",
+               side_effect=lambda ip, **kw: f"{ip}:5555"):
+        result = main()
+    disconnect.assert_not_called()
+    assert result == expected
+
+
+@pytest.mark.parametrize("live,choice,expected", [
+    ([], "2", [1]), ([], "", []), ([0, 2], "", [0, 2]),
+    ([0, 2], "2", [0, 1, 2]), ([0, 2], "4", []),
+])
+def test_numbered_selection_adds_to_connected_rows(live, choice, expected):
+    from adb_wifi_connect.ui import select_devices
+    devices = [(f"10.0.0.{i+1}", "phone", i in live) for i in range(3)]
+    with patch("builtins.input", return_value=choice):
+        assert select_devices(devices, is_tty=False) == expected
 
 
 def test_select_devices_noninteractive_invalid():
@@ -796,7 +829,7 @@ def test_curses_selection_scan_failed_shows_status_and_keeps_waiting():
     the selector open for the next scan."""
     devices = [("192.168.1.167", "Pixel", False)]
     events = queue.Queue()
-    events.put({"kind": "scan-failed", "ip": "1.2.3.9"})
+    events.put({"kind": "scan-failed", "ip": "1.2.3.9", "reason": "rejected"})
     session = MagicMock()
     session.events = events
     rows = []
@@ -818,7 +851,7 @@ def test_curses_selection_scan_failed_shows_status_and_keeps_waiting():
         from adb_wifi_connect.ui import _curses_selection
         result = _curses_selection(devices, session=session)
 
-    assert "  Pairing failed for 1.2.3.9 — try again" in "".join(rows)
+    assert "  Pairing failed: rejected" in "".join(rows)
     assert result == []
 
 

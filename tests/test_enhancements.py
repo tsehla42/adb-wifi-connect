@@ -40,16 +40,20 @@ def test_is_device_connected_uses_argv_lists():
     with patch('adb_wifi_connect.adb.ADB_PATH', 'adb-custom'), \
          patch('subprocess.run') as mock_run:
         outputs = [
-            MagicMock(stdout="List of devices attached\n1.2.3.4:5555 device\n",
+            MagicMock(stdout="List of devices attached\n1.2.3.4:5555\tdevice\n",
                       returncode=0),
+            MagicMock(stdout="", returncode=1),
             MagicMock(stdout="disconnected 1.2.3.4:5555", returncode=0),
             MagicMock(stdout="connected to 1.2.3.4:5555", returncode=0),
-            MagicMock(stdout="test\n", returncode=0),
+            MagicMock(stdout="ok\n", returncode=0),
         ]
         mock_run.side_effect = outputs
         assert is_device_connected("1.2.3.4") == 5555
 
-    assert mock_run.call_count == 4
+    probe = ["-s", "1.2.3.4:5555", "shell", "echo", "ok"]
+    assert [c[0][0][1:] for c in mock_run.call_args_list] == [
+        ["devices"], probe, ["disconnect", "1.2.3.4:5555"],
+        ["connect", "1.2.3.4:5555"], probe]
     for c in mock_run.call_args_list:
         argv = c[0][0]
         assert isinstance(argv, list), f"expected argv list, got {argv!r}"
@@ -57,17 +61,123 @@ def test_is_device_connected_uses_argv_lists():
         assert 'shell' not in c[1]
 
 
-def test_scan_for_adb_port_uses_argv_lists():
-    def fake_run(argv, **kwargs):
-        assert isinstance(argv, list), f"expected argv list, got {argv!r}"
-        assert argv[0] == 'scan-adb'
-        if argv[2] == "1.2.3.4:5555":
-            return MagicMock(stdout="connected to 1.2.3.4:5555", returncode=0)
-        return MagicMock(stdout="cannot connect to 1.2.3.4:xxxx", returncode=1)
+def test_scan_rejects_non_ipv4_before_discovery():
+    with patch('subprocess.run') as run, patch('socket.socket') as sock, \
+         patch.object(adb.time, 'sleep', side_effect=AssertionError("unexpected wait")):
+        for ip in (None, "phone.local.", "::1", "127.1", "256.0.0.1", 123):
+            assert scan_for_adb_port(ip) is None
+        run.assert_not_called()
+        sock.assert_not_called()
 
-    with patch('adb_wifi_connect.adb.ADB_PATH', 'scan-adb'), \
-         patch('subprocess.run', side_effect=fake_run):
-        assert scan_for_adb_port("1.2.3.4", timeout=5) == 5555
+
+def test_scan_verifies_matching_mdns_port_before_sweep():
+    rows = ("adb-other\t_adb-tls-connect._tcp\t1.2.3.5:33027\n"
+            "adb-phone\t_adb-tls-pairing._tcp\t1.2.3.4:33028\n"
+            "adb-phone\t_adb-tls-connect._tcp\t1.2.3.4:41261\n")
+    with patch('subprocess.run', return_value=MagicMock(stdout=rows)) as run, \
+         patch.object(adb, 'run_adb_connect', return_value=True) as connect, \
+         patch.object(adb.time, 'monotonic', side_effect=[10, 10, 10, 10, 11]), \
+         patch('socket.socket') as sock, \
+         patch.object(adb.time, 'sleep', side_effect=AssertionError("unexpected wait")):
+        assert scan_for_adb_port("1.2.3.4") == 41261
+        connect.assert_called_once_with("1.2.3.4", 41261, timeout=3, echo=False)
+        assert sock.call_count == 2
+        assert [c[0][0] for c in run.call_args_list] == [["adb", "mdns", "services"]]
+
+
+def test_scan_skips_sweep_when_mdns_verification_exhausts_budget():
+    with patch.object(adb, 'mdns_services', return_value=[("phone", "1.2.3.4", 41261)]), \
+         patch.object(adb, 'run_adb_connect', return_value=False) as connect, \
+         patch('socket.socket') as sock, \
+         patch.object(adb.time, 'monotonic', side_effect=[10, 10, 10, 10, 24, 25]):
+        assert scan_for_adb_port("1.2.3.4", timeout=15) is None
+        connect.assert_called_once_with("1.2.3.4", 41261, timeout=1, echo=False)
+        assert sock.call_count == 2
+
+
+def test_scan_skips_sweep_when_mdns_exhausts_budget():
+    with patch.object(adb, 'mdns_services', return_value=[]), \
+         patch('socket.socket') as sock, \
+         patch.object(adb.time, 'monotonic', side_effect=[10, 10, 10, 10, 25]):
+        assert scan_for_adb_port("1.2.3.4", timeout=15) is None
+        assert sock.call_count == 2
+
+
+def test_scan_deadline_stops_unfinished_sweep():
+    with patch.object(adb, 'mdns_services', return_value=[]), \
+         patch('socket.socket') as sock, \
+         patch.object(adb.time, 'monotonic', side_effect=[10]*7 + [25, 25, 25]):
+        assert scan_for_adb_port("1.2.3.4", timeout=15) is None
+        assert sock.call_count == 3
+        sock.return_value.close.assert_called_once()
+
+
+def _completed_scan(open_ports, success=None, mdns_rows=""):
+    """Immediate results with a frozen clock: completion must end the wait."""
+    probed = []
+
+    class FakeSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def setblocking(self, flag):
+            assert not flag
+
+        def close(self):
+            pass
+
+        def settimeout(self, seconds):
+            assert seconds == 0.25
+
+        def connect_ex(self, address):
+            host, port = address
+            assert host == "1.2.3.4"
+            probed.append(port)
+            return 0 if port in open_ports else 1
+
+    def fake_run(argv, **kwargs):
+        assert 0 < kwargs["timeout"] <= 15
+        assert "shell" not in kwargs
+        output = "connected to phone" if argv[-1] == f"1.2.3.4:{success}" else ""
+        if argv[1] == "mdns":
+            output = mdns_rows
+        return MagicMock(stdout=output, stderr="")
+
+    with patch.object(adb, 'ADB_PATH', 'scan-adb'), \
+         patch('subprocess.run', side_effect=fake_run) as run, \
+         patch('socket.socket', FakeSocket), \
+         patch.object(adb.time, 'monotonic', return_value=10), \
+         patch.object(adb.time, 'sleep', side_effect=AssertionError("unexpected wait")):
+        result = scan_for_adb_port("1.2.3.4", timeout=15)
+    assert probed == [5555, 5556, *range(32768, success + 1 if success else 61000)]
+    return result, [c[0][0] for c in run.call_args_list]
+
+
+def test_scan_falls_back_to_verified_socket_result_after_stale_mdns():
+    rows = "adb-phone\t_adb-tls-connect._tcp\t1.2.3.4:41261\n"
+    assert _completed_scan({33027}, success=33027, mdns_rows=rows) == (
+        33027, [["scan-adb", "mdns", "services"],
+                ["scan-adb", "connect", "1.2.3.4:41261"],
+                ["scan-adb", "connect", "1.2.3.4:33027"]])
+
+
+def test_scan_finishes_when_all_ports_closed():
+    assert _completed_scan(set()) == (None, [["scan-adb", "mdns", "services"]])
+
+
+def test_scan_rejects_open_non_adb_port():
+    assert _completed_scan({33027}) == (
+        None, [["scan-adb", "mdns", "services"], ["scan-adb", "connect", "1.2.3.4:33027"]])
+
+
+def test_scan_for_adb_port_uses_argv_lists():
+    assert _completed_scan({33027, 41261, 60999}, success=41261) == (
+        41261, [["scan-adb", "mdns", "services"],
+                ["scan-adb", "connect", "1.2.3.4:33027"],
+                ["scan-adb", "connect", "1.2.3.4:41261"]])
 
 
 # --- --debug logging ---
@@ -80,7 +190,7 @@ def test_main_debug_flag_configures_debug_logging():
     with patch('adb_wifi_connect.cli.discover_all_phones', return_value=devices), \
          patch('adb_wifi_connect.cli.connect_single_device', return_value="192.168.1.10:5555"), \
          patch('adb_wifi_connect.cli.logging.basicConfig') as mock_bc, \
-         patch('sys.argv', ['awc', '--debug']):
+         patch('sys.argv', ['awc', '--all', '--debug']):
         from adb_wifi_connect.connect import main
         main()
     mock_bc.assert_called_once()
@@ -460,7 +570,7 @@ def test_main_on_connect_flag_threads_through():
     with patch('adb_wifi_connect.cli.discover_all_phones', return_value=devices), \
          patch('adb_wifi_connect.cli.connect_single_device',
                return_value="192.168.1.10:5555") as csd, \
-         patch('sys.argv', ['awc', '--on-connect', 'scrcpy']):
+         patch('sys.argv', ['awc', '--all', '--on-connect', 'scrcpy']):
         from adb_wifi_connect.connect import main
         main()
     assert csd.call_args.kwargs.get('on_connect') == 'scrcpy'
@@ -473,7 +583,7 @@ def test_main_qr_defaults_to_ascii():
     with patch('adb_wifi_connect.cli.discover_all_phones', return_value=devices), \
          patch('adb_wifi_connect.cli.connect_single_device',
                return_value="192.168.1.10:5555") as csd, \
-         patch('sys.argv', ['awc']):
+         patch('sys.argv', ['awc', '--all']):
         from adb_wifi_connect.connect import main
         main()
     assert csd.call_args.kwargs.get('qr_mode') == 'ascii'
@@ -775,7 +885,7 @@ def test_main_adb_path_flag_sets_adb_path():
              patch('adb_wifi_connect.cli.connect_single_device',
                    return_value="192.168.1.10:5555"), \
              patch('sys.argv',
-                   ['awc', '--adb-path', '/opt/platform-tools/adb']):
+                   ['awc', '--all', '--adb-path', '/opt/platform-tools/adb']):
             from adb_wifi_connect.connect import main
             main()
         assert adb.ADB_PATH == "/opt/platform-tools/adb"

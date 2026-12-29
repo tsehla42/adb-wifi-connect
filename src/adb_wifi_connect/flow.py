@@ -12,10 +12,10 @@ from .qr import generate_code, generate_device_name, format_qr_data, display_qr
 from .adb import (is_device_connected, run_adb_pair, run_adb_connect,
                   connect_with_retries, scan_for_adb_port, run_on_connect)
 from .mdns import (discover_connection_port, discover_all_phones,
-                   _resolve_host, _browse, _short_service_name,
+                   _service_ip, _browse, _short_service_name,
                    MDNS_TYPE, MDNS_CONNECT_TYPE, Zeroconf)
 from .ui import (ask_pairing_code, ask_pairing_port, ask_connection_port,
-                 ask_ip, poll_stdin, select_devices, format_row)
+                 ask_ip, poll_stdin, select_devices, format_row, _scan_failure)
 
 log = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ class PairingSession:
     for the main thread to route:
       {"kind": "scanned", "ip", "short", "port", "target", "identity"}
         once pair + connect + identity read are done, or
-      {"kind": "scan-failed", "ip"}
+      {"kind": "scan-failed", "ip", optional "reason"}
         when pairing or port resolution fails — the listener keeps
         running, so the next scan is still served (retry-capable).
     `done`/`result` record the FIRST scan only (result set just before
@@ -57,6 +57,9 @@ class PairingSession:
         self.events = queue.Queue()
         self._stop = threading.Event()
         self._thread = None
+        self._zc = None
+        self._browse_lock = threading.Lock()
+        self._tried = set()
 
     def start(self, title=None):
         """Render the QR now and begin listening. Returns self."""
@@ -72,14 +75,23 @@ class PairingSession:
             print("[zeroconf not installed — QR mode unavailable]")
             print("[Install: pip install zeroconf]")
         display_qr(self.qr_data, mode=self.qr_mode)
+        if Zeroconf is not None:
+            try:
+                self._zc = Zeroconf()
+            except OSError as exc:
+                print(f"[QR listener unavailable: {exc}]")
+                return self
         self._thread = threading.Thread(target=self._listen, daemon=True)
         self._thread.start()
         return self
 
     def stop(self):
-        """End the listener: it exits within the current browse tick
-        (≈ SCAN_TICK). Idempotent."""
+        """Wake the browse and wait for browser cancellation before closing."""
         self._stop.set()
+        with self._browse_lock:
+            if self._zc is not None:
+                self._zc.close()
+                self._zc = None
 
     # --- listener (background thread): side effects only, zero prints ---
 
@@ -95,44 +107,67 @@ class PairingSession:
             return
         while not self._stop.is_set():
             try:
-                info = self._next_pairing_service()
-                if info is not None:
-                    self._serve_scan(info)
+                record = self._next_pairing_service()
+                if record is not None and not self._stop.is_set():
+                    self._serve_scan(*record)
             except Exception:
                 log.debug("scan listener iteration failed", exc_info=True)
-                time.sleep(SCAN_TICK)  # keep tick cadence, never hot-loop
+                self._stop.wait(SCAN_TICK)  # keep tick cadence, never hot-loop
+
+    def _browse_service(self, service_type, timeout, on_info):
+        # Serialize the entire browser lifetime with close(), including
+        # cancellation, but leave adb calls outside the lock.
+        with self._browse_lock:
+            if not self._stop.is_set():
+                _browse([service_type], timeout, on_info, zc=self._zc,
+                        stop_event=self._stop)
 
     def _next_pairing_service(self):
-        """One silent pairing browse tick: the first pairing record with
-        a server, or None when nothing was found this tick."""
+        """Return a fresh (record, IPv4) for this QR, or None this tick."""
         found = [None]
 
         def on_info(service_type, info):
-            if getattr(info, "server", None):
-                found[0] = info
+            name = info.name.split(".", 1)[0]
+            if name != self.pair_name or (name, info.port) in self._tried:
+                return False
+            ip = _service_ip(info)
+            if ip:
+                found[0] = (info, ip)
                 return True
             return False
 
-        _browse([MDNS_TYPE], SCAN_TICK, on_info)
+        self._browse_service(MDNS_TYPE, SCAN_TICK, on_info)
         return found[0]
 
-    def _serve_scan(self, info):
+    def _serve_scan(self, info, ip):
         """Pair the phone that scanned, resolve ITS connection port, then
         queue the outcome and update result/done (result: first success
         wins). Either outcome continues the outer loop — failures queue
-        'scan-failed' and stay retryable."""
-        ip = _resolve_host(info.server)
+        'scan-failed' and a fresh port can be tried."""
         pairing_port = info.port
+        self._tried.add((self.pair_name, pairing_port))
         short = _short_service_name(info.name)
         log.debug("scan from %s (%s), pairing port %s", ip, short,
                   pairing_port)
 
-        if not run_adb_pair(ip, pairing_port, self.pair_code):
+        errors = []
+        try:
+            paired = run_adb_pair(ip, pairing_port, self.pair_code, echo=False,
+                                  on_error=errors.append)
+        except OSError as exc:
+            errors.append(str(exc))
+            paired = False
+        if not paired:
             log.debug("pair failed for %s — queueing scan-failed", ip)
-            self.events.put({"kind": "scan-failed", "ip": ip})
+            reason = "\n".join(errors) or "No response from adb"
+            self.events.put({"kind": "scan-failed", "ip": ip, "reason": reason})
             return
 
+        if self._stop.is_set():
+            return
         port = self._connect_port_for(ip)
+        if self._stop.is_set():
+            return
         if port is None:
             log.debug("no connect port for %s — queueing scan-failed", ip)
             self.events.put({"kind": "scan-failed", "ip": ip})
@@ -158,13 +193,12 @@ class PairingSession:
         found = [None]
 
         def on_info(service_type, info):
-            server = getattr(info, "server", None)
-            if server and _resolve_host(server) == ip:
+            if _service_ip(info) == ip:
                 found[0] = info
                 return True
             return False
 
-        _browse([MDNS_CONNECT_TYPE], CONNECT_CAP, on_info)
+        self._browse_service(MDNS_CONNECT_TYPE, CONNECT_CAP, on_info)
         return None if found[0] is None else found[0].port
 
 
@@ -369,12 +403,10 @@ def direct_connect(target=None, code=None, port=None, on_connect=None):
             if connect_with_retries(ip, connect_port, retries=3, delay=1.0):
                 return success(f"{ip}:{connect_port}")
         else:
-            cip, cport = discover_connection_port(timeout=8)
-            if cport:
-                target_ip = _resolve_host(cip) if cip else ip
-                if connect_with_retries(target_ip, cport,
-                                        retries=3, delay=1.0):
-                    return success(f"{target_ip}:{cport}")
+            cip, cport = discover_connection_port(timeout=8, ip=ip)
+            if cip == ip and cport:
+                if connect_with_retries(ip, cport, retries=3, delay=1.0):
+                    return success(f"{ip}:{cport}")
             scan_port = scan_for_adb_port(ip, timeout=10)
             if scan_port:
                 return success(f"{ip}:{scan_port}")
@@ -406,11 +438,10 @@ def direct_connect(target=None, code=None, port=None, on_connect=None):
             return success(f"{ip}:{connect_port}")
         print(f"  Failed to connect to {ip}:{connect_port}")
         return None
-    cip, cport = discover_connection_port(timeout=8)
-    if cport:
-        target_ip = _resolve_host(cip) if cip else ip
-        if connect_with_retries(target_ip, cport, retries=3, delay=1.0):
-            return success(f"{target_ip}:{cport}")
+    cip, cport = discover_connection_port(timeout=8, ip=ip)
+    if cip == ip and cport:
+        if connect_with_retries(ip, cport, retries=3, delay=1.0):
+            return success(f"{ip}:{cport}")
     scan_port = scan_for_adb_port(ip, timeout=10)
     if scan_port:
         return success(f"{ip}:{scan_port}")
@@ -429,7 +460,8 @@ def _serial_alive(serial):
     try:
         check = subprocess.run(
             [adb.ADB_PATH, "-s", serial, "shell", "echo", "test"],
-            capture_output=True, text=True, timeout=5)
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=5)
         return check.returncode == 0
     except Exception:
         return False
@@ -485,7 +517,7 @@ def wait_for_scanned_event(session, tick=0.5):
                 break
             kind = event.get("kind")
             if kind == "scan-failed":
-                print(f"  Pairing failed for {event.get('ip')} — scan again")
+                print(_scan_failure(event))
             elif kind == "scanned":
                 if _verify_scanned_event(event):
                     return event
@@ -507,7 +539,7 @@ def wait_for_scanned_event(session, tick=0.5):
 def connect_single_device(ip, port=None, skip_pair=False, manual=False,
                           qr_mode="auto", on_connect=None, session=None,
                           paired=False, short_name=None,
-                          connect_port=None, quiet=False):
+                          connect_port=None, quiet=False, on_retarget=None):
     """
     Connect to a single device. Returns "ip:port" on success, None on failure.
     When port is provided, skips mDNS discovery and port scanning.
@@ -516,6 +548,7 @@ def connect_single_device(ip, port=None, skip_pair=False, manual=False,
     consumes `session.events` (fresh events only — done/result are never
     keyed on), and the LISTENER owns pairing: a scanned event is
     verified and completed here, never re-paired.
+    on_retarget(ip, port) reports the address selected by a QR scan.
     paired=True skips the pairing branch entirely (no session, no QR wait,
     no manual prompts); short_name + connect_port enable reusing an already
     live mDNS-form transport instead of opening a duplicate one (spec §5).
@@ -546,18 +579,27 @@ def connect_single_device(ip, port=None, skip_pair=False, manual=False,
 
     # Pairing (if needed) — already-paired devices never see a QR wait
     if not skip_pair and not paired:
+        # A Ready advertisement says nothing about trust in this PC.
+        if connect_port and run_adb_connect(ip, connect_port, echo=False):
+            return success(f"{ip}:{connect_port}")
+
         if not manual:
             # Reuse the live session (QR already on screen); its listener
             # pairs every scan itself and queues the outcome for THIS
             # wait to consume.
-            if session is None:
+            owns_session = session is None
+            if owns_session:
                 session = start_pairing_session(
                     qr_mode, title=f"\n  QR CODE PAIRING for {ip}")
 
             print("\n  Waiting for the QR scan — press Enter for manual mode, "
                   "Ctrl+C to quit\n")
 
-            outcome = wait_for_scanned_event(session)
+            try:
+                outcome = wait_for_scanned_event(session)
+            finally:
+                if owns_session:
+                    session.stop()
 
             if outcome == "manual":
                 print("  Switching to manual mode...")
@@ -574,6 +616,8 @@ def connect_single_device(ip, port=None, skip_pair=False, manual=False,
                 # successful pair). Target/transport come from the
                 # event payload: straight to the connection phase.
                 port = event.get("port")
+                if on_retarget is not None:
+                    on_retarget(ip, port)
                 short_name = event.get("short")
                 connect_port = event.get("port")
 
@@ -582,8 +626,12 @@ def connect_single_device(ip, port=None, skip_pair=False, manual=False,
             print("  On your phone: Settings -> Developer options -> Wireless debugging")
             print("  Tap 'Pair device with pairing code'\n")
 
-            pair_code = ask_pairing_code()
-            pair_port = ask_pairing_port()
+            try:
+                pair_code = ask_pairing_code()
+                pair_port = ask_pairing_port()
+            except EOFError:
+                print("  Pairing requires a pairing code and port. Run awc interactively.")
+                return None
 
             print(f"\n  Pairing...")
             if not run_adb_pair(ip, pair_port, pair_code):
@@ -607,18 +655,18 @@ def connect_single_device(ip, port=None, skip_pair=False, manual=False,
     if port is not None:
         if connect_with_retries(ip, port, retries=3, delay=1.0, echo=echo):
             return success(f"{ip}:{port}")
-        print(f"  Failed to connect to {ip}:{port}")
+        print(f"  adb could not open a connection on port {port} for {ip}.")
         return None
 
-    # Try mDNS port discovery
-    connect_ip, connect_port = discover_connection_port(timeout=10)
-    if connect_port:
-        if connect_ip:
-            connect_ip = _resolve_host(connect_ip)
-            ip = connect_ip
-        if connect_with_retries(ip, connect_port, retries=3, delay=1.0,
+    # Prefer the record's known port; rediscover only for this phone.
+    if connect_port and connect_with_retries(ip, connect_port, retries=3,
+                                             delay=1.0, echo=echo):
+        return success(f"{ip}:{connect_port}")
+    connect_ip, discovered = discover_connection_port(timeout=10, ip=ip)
+    if connect_ip == ip and discovered and discovered != connect_port:
+        if connect_with_retries(ip, discovered, retries=3, delay=1.0,
                                 echo=echo):
-            return success(f"{ip}:{connect_port}")
+            return success(f"{ip}:{discovered}")
 
     # Fall back to port scanning
     scan_port = scan_for_adb_port(ip, timeout=15)
@@ -638,30 +686,32 @@ def connect_single_device(ip, port=None, skip_pair=False, manual=False,
                                 echo=echo):
             return success(f"{ip}:{manual_port}")
 
-    print(f"  Failed to connect to {ip}")
+    print(f"  No working ADB port found for {ip}.")
     return None
 
 
 def connect(ip=None, port=None, skip_pair=False, manual=False, qr_mode="auto",
-            on_connect=None):
+            on_connect=None, *, on_retarget=None):
     """
     Main connection flow.
     Returns connected "ip:port" string on success.
     """
     try:
-        return _connect_inner(ip, port, skip_pair, manual, qr_mode, on_connect)
+        return _connect_inner(ip, port, skip_pair, manual, qr_mode, on_connect,
+                              on_retarget=on_retarget)
     except KeyboardInterrupt:
         print("\n\n  Cancelled.")
         sys.exit(1)
 
 
 def _connect_inner(ip, port, skip_pair, manual, qr_mode="auto",
-                   on_connect=None):
+                   on_connect=None, *, on_retarget=None):
     # If IP specified, use single-device flow
     if ip is not None:
+        callbacks = {"on_retarget": on_retarget} if on_retarget is not None else {}
         return connect_single_device(ip, port=port, skip_pair=skip_pair,
                                      manual=manual, qr_mode=qr_mode,
-                                     on_connect=on_connect)
+                                     on_connect=on_connect, **callbacks)
 
     # Auto-discover all devices
     print("  Discovering phone IP via mDNS...")

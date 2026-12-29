@@ -1,15 +1,18 @@
 import logging
 import re
+import socket
 import threading
 import time
+from typing import Optional
 
 from .adb import connected_serials, mdns_services
 
 log = logging.getLogger(__name__)
 
 try:
-    from zeroconf import Zeroconf, ServiceBrowser
+    from zeroconf import IPVersion, Zeroconf, ServiceBrowser
 except ImportError:
+    IPVersion = None
     Zeroconf = None
     ServiceBrowser = None
 
@@ -18,43 +21,48 @@ MDNS_CONNECT_TYPE = "_adb-tls-connect._tcp.local."
 
 
 def _resolve_host(server):
-    """Resolve mDNS hostname to IP. Returns IP string, or original server if already an IP."""
-    import socket
-    # If it's already an IP address, return as-is
-    try:
-        socket.inet_aton(server)
-        return server
-    except OSError:
-        pass
-    # Resolve hostname
+    """Return an IPv4 address or None if the host cannot be resolved."""
+    if not server:
+        return None
     try:
         return socket.gethostbyname(server)
-    except socket.gaierror:
-        return server  # Return hostname as-is, ADB can handle it
+    except OSError:
+        return None
+
+
+def _service_ip(info) -> Optional[str]:
+    """Prefer the advertised IPv4 address: Windows may not resolve .local."""
+    if IPVersion is not None:
+        addresses = info.parsed_addresses(IPVersion.V4Only)
+        if len(addresses):
+            return addresses[0]
+    return _resolve_host(info.server)
 
 
 def _short_service_name(name):
     """Strip the mDNS service decoration from a service instance name:
     'adb-A1B2C3D4E5F6-xyz123._adb-tls-connect._tcp.local.' -> 'A1B2C3D4E5F6-xyz123'.
-    Names without the decoration come back unchanged."""
+    Drop trailing DNS dots even on undecorated names."""
     base = name.split("._adb-tls", 1)[0]
     if base != name and base.startswith("adb-"):
-        return base[len("adb-"):]
-    return base
+        base = base[len("adb-"):]
+    return base.rstrip(".")
 
 
-def _browse(types, timeout, on_info, grace=None):
+def _browse(types, timeout, on_info, grace=None, zc=None, stop_event=None):
     """Browse mDNS service types until timeout, stop-signal, or grace expiry.
 
     on_info(service_type, info) receives each discovered service; return
-    True to stop browsing immediately. With grace, browsing also stops
-    `grace` seconds after the first info with a truthy `.server` is seen
-    (set-once grace window — mirrors the original found_devices guard).
-    Always cancels every browser and closes the Zeroconf instance.
+    True to stop browsing immediately, False to continue, None to skip.
+    With grace, stop after `grace` seconds without a new accepted service.
+    Setting stop_event interrupts the poll wait and starts cancellation.
+    Cancels every browser. A supplied Zeroconf instance stays caller-owned.
     Callers must check `Zeroconf is None` themselves.
     """
     lock = threading.Lock()
-    state = {"stopped": False, "seen": False}
+    seen = set()
+    deadline = time.monotonic() + timeout
+    state = {"stopped": False, "until": deadline}
 
     class Listener:
         def add_service(self, zc, type, name):
@@ -65,8 +73,9 @@ def _browse(types, timeout, on_info, grace=None):
             with lock:
                 if stop:
                     state["stopped"] = True
-                if getattr(info, "server", None):
-                    state["seen"] = True
+                elif grace is not None and stop is not None and (type, name) not in seen:
+                    seen.add((type, name))
+                    state["until"] = min(deadline, time.monotonic() + grace)
 
         def remove_service(self, zc, type, name):
             pass
@@ -74,28 +83,29 @@ def _browse(types, timeout, on_info, grace=None):
         def update_service(self, zc, type, name):
             pass
 
-    zc = Zeroconf()
+    owns_zc = zc is None
+    if owns_zc:
+        zc = Zeroconf()
     listener = Listener()
-    browsers = [ServiceBrowser(zc, svc_type, listener) for svc_type in types]
-
-    deadline = time.time() + timeout
-    grace_deadline = None
-    while time.time() < deadline:
-        with lock:
-            stopped = state["stopped"]
-            seen = state["seen"]
-        if stopped:
-            break
-        if grace is not None and seen:
-            if grace_deadline is None:
-                grace_deadline = time.time() + grace
-            elif time.time() >= grace_deadline:
+    browsers = []
+    try:
+        for svc_type in types:
+            browsers.append(ServiceBrowser(zc, svc_type, listener))
+        while True:
+            with lock:
+                remaining = state["until"] - time.monotonic()
+                if state["stopped"] or remaining <= 0:
+                    break
+            interval = min(0.5, remaining)
+            if stop_event is None:
+                time.sleep(interval)
+            elif stop_event.wait(interval):
                 break
-        time.sleep(0.5)
-
-    for browser in browsers:
-        browser.cancel()
-    zc.close()
+    finally:
+        for browser in browsers:
+            browser.cancel()
+        if owns_zc:
+            zc.close()
 
 
 def discover_pairing_service(timeout=30, announce=None):
@@ -116,7 +126,10 @@ def discover_pairing_service(timeout=30, announce=None):
     result = [None]
 
     def on_info(service_type, info):
-        result[0] = (info.server, info.port)
+        ip = _service_ip(info)
+        if not ip:
+            return False
+        result[0] = (ip, info.port)
         return True
 
     _browse([MDNS_TYPE], timeout, on_info)
@@ -124,12 +137,12 @@ def discover_pairing_service(timeout=30, announce=None):
     return result[0]
 
 
-def discover_connection_port(timeout=10):
+def discover_connection_port(timeout=10, *, ip=None):
     """
     Discover the ADB connection port via mDNS after pairing.
     Uses zeroconf to find the _adb-tls-connect service.
-    Returns (server, port) tuple or (None, None) if not found.
-    server may be an IP or hostname.
+    Returns (ip, port) for the requested IP (or any IP when omitted),
+    or (None, None) if not found.
     """
     if Zeroconf is None:
         return None, None
@@ -137,7 +150,10 @@ def discover_connection_port(timeout=10):
     result = [None, None]
 
     def on_info(service_type, info):
-        result[0] = info.server
+        address = _service_ip(info)
+        if not address or (ip is not None and address != ip):
+            return False
+        result[0] = address
         result[1] = info.port
         return True
 
@@ -225,15 +241,14 @@ def merge_connected(records, serials, services):
     return result
 
 
-def discover_all_phones(timeout=15, grace=1.0):
+def discover_all_phones(timeout=15, grace=1.5):
     """
     Discover ALL Android devices via mDNS.
     Returns list of 7-tuples (ip, short_name, is_connected, is_paired,
     connect_port, identity, serials) — see merge_connected: connect_port is the _adb-tls-connect record's
     port (None when only the pairing service was seen), identity is a
     reserved slot — always None at discovery.
-    Returns early `grace` seconds after the first device is seen —
-    devices still arriving inside that window are collected too.
+    Returns early `grace` seconds after the last new service is seen.
     """
     if Zeroconf is None:
         # No mDNS library: phones adb already has connected still count
@@ -243,20 +258,18 @@ def discover_all_phones(timeout=15, grace=1.0):
     found_devices = {}  # ip -> (name, is_paired, connect_port)
 
     def on_info(service_type, info):
-        if info.server:
-            ip = _resolve_host(info.server)
-            if ip:
-                log.debug("mDNS: %s %s -> %s:%s", service_type, info.name, ip, info.port)
-                with lock:
-                    is_connect = service_type == MDNS_CONNECT_TYPE
-                    if ip not in found_devices:
-                        found_devices[ip] = (info.name, is_connect,
-                                             info.port if is_connect else None)
-                    elif is_connect:
-                        # connect record after a pairing record: paired
-                        # now, and carries the connection port
-                        name, _, _ = found_devices[ip]
-                        found_devices[ip] = (name, True, info.port)
+        ip = _service_ip(info)
+        if not ip:
+            return None
+        log.debug("mDNS: %s %s -> %s:%s", service_type, info.name, ip, info.port)
+        with lock:
+            is_connect = service_type == MDNS_CONNECT_TYPE
+            if ip not in found_devices:
+                found_devices[ip] = (info.name, is_connect,
+                                     info.port if is_connect else None)
+            elif is_connect:
+                name, _, _ = found_devices[ip]
+                found_devices[ip] = (name, True, info.port)
         return False
 
     _browse([MDNS_CONNECT_TYPE, MDNS_TYPE], timeout, on_info, grace=grace)
@@ -273,5 +286,4 @@ def discover_all_phones(timeout=15, grace=1.0):
                        connect_port, None))
 
     # A phone adb already has connected is never missing from the list
-    # (mDNS stops 1s after the first reply — a slow responder is missed)
     return merge_connected(result, serials, mdns_services())

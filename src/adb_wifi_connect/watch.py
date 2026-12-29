@@ -2,7 +2,7 @@ import logging
 import threading
 
 from .mdns import (Zeroconf, ServiceBrowser, MDNS_TYPE, MDNS_CONNECT_TYPE,
-                   _resolve_host, discover_all_phones)
+                   _service_ip, discover_all_phones)
 from .flow import connect_single_device
 from .adb import is_device_connected
 
@@ -12,7 +12,7 @@ log = logging.getLogger(__name__)
 class WatchListener:
     """zeroconf listener tracking advertised state for watched devices.
 
-    state[ip] is True (connect service seen -> phone is paired),
+    state[ip] is True (connect service seen -> wireless debugging on),
     "pair" (only the pairing service is advertised), or False
     (services removed -> phone gone or wireless debugging off).
 
@@ -29,9 +29,9 @@ class WatchListener:
     def add_service(self, zc, type, name):
         try:
             info = zc.get_service_info(type, name)
-            if not info or not info.server:
+            if not info:
                 return
-            ip = _resolve_host(info.server)
+            ip = _service_ip(info)
             if not ip:
                 return
             with self.lock:
@@ -70,7 +70,7 @@ def watch_cycle(targets, state, connected_cache, skip_pair=False,
             results[ip] = f"{ip}:{port}"
             continue
         connected_cache.discard(ip)
-        # Phone advertising the connect service is already paired
+        # Try connecting silently first when wireless debugging is on.
         effective_skip_pair = skip_pair or state.get(ip) is True
         target = connect_single_device(ip, skip_pair=effective_skip_pair,
                                        manual=manual, qr_mode=qr_mode,

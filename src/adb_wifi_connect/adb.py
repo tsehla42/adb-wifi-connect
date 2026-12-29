@@ -2,8 +2,13 @@
 # import-safe on the declared >=3.7 floor.
 from __future__ import annotations
 
+import errno
+import ipaddress
 import logging
 import os
+import selectors
+import re
+import socket
 import subprocess
 import threading
 import time
@@ -13,35 +18,35 @@ log = logging.getLogger(__name__)
 ADB_PATH = "adb"
 
 
-def is_device_connected(ip):
-    """Check if device is already connected via ADB and actually responds.
-    Returns the port number if connected, None otherwise."""
+def _probe(serial):
     try:
         result = subprocess.run(
-            [ADB_PATH, "devices"], capture_output=True, text=True, timeout=5
+            [ADB_PATH, "-s", serial, "shell", "echo", "ok"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3
         )
-        if f"{ip}:" not in result.stdout or "device" not in result.stdout:
-            return None
-        # Extract port and verify device actually responds
-        for line in result.stdout.splitlines():
-            if f"{ip}:" in line and "device" in line:
-                serial = line.split()[0]
-                port_str = serial.split(":")[1]
-                # Disconnect stale entry first, then reconnect
+        return result.returncode == 0 and result.stdout.strip() == "ok"
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def is_device_connected(ip):
+    """Return a responsive port for ip, repairing only stale transports."""
+    for serial in sorted(connected_serials()):
+        host, _, port = serial.rpartition(":")
+        if host != ip or not port.isdigit():
+            continue
+        try:
+            if not _probe(serial):
                 subprocess.run([ADB_PATH, "disconnect", serial],
                                capture_output=True, timeout=5)
                 subprocess.run([ADB_PATH, "connect", serial],
                                capture_output=True, timeout=5)
-                # Actually verify the device responds
-                check = subprocess.run(
-                    [ADB_PATH, "-s", serial, "shell", "echo", "test"],
-                    capture_output=True, text=True, timeout=5
-                )
-                if check.returncode == 0:
-                    return int(port_str)
-        return None
-    except Exception:
-        return None
+                if not _probe(serial):
+                    continue
+            return int(port)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
 
 
 def connected_ips():
@@ -51,7 +56,8 @@ def connected_ips():
     connected_ips = set()
     try:
         proc = subprocess.run(
-            [ADB_PATH, "devices"], capture_output=True, text=True, timeout=5
+            [ADB_PATH, "devices"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=5
         )
         for line in proc.stdout.splitlines():
             if "\tdevice" in line:
@@ -71,7 +77,8 @@ def connected_serials():
     serials = set()
     try:
         proc = subprocess.run(
-            [ADB_PATH, "devices"], capture_output=True, text=True, timeout=5
+            [ADB_PATH, "devices"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=5
         )
         for line in proc.stdout.splitlines():
             parts = line.split("\t")
@@ -82,14 +89,15 @@ def connected_serials():
     return serials
 
 
-def mdns_services():
+def mdns_services(timeout=5):
     """[(short, ip, port), ...] for every `_adb-tls-connect._tcp` row of
     `adb mdns services` (instance `adb-<short>` -> short). adb's own mDNS
     view — gives the IP behind an mDNS-form serial. [] on any failure."""
     rows = []
     try:
         proc = subprocess.run([ADB_PATH, "mdns", "services"],
-                              capture_output=True, text=True, timeout=5)
+                              capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
         for line in (proc.stdout or "").splitlines():
             parts = line.split("\t")
             if len(parts) < 3 or parts[1].strip() != "_adb-tls-connect._tcp":
@@ -114,7 +122,7 @@ def read_identity(serial):
     log.debug("Running: %s", " ".join(argv))
     try:
         result = subprocess.run(argv, capture_output=True, text=True,
-                                timeout=3)
+                                encoding="utf-8", errors="replace", timeout=3)
         log.debug("adb identity rc=%s stdout=%r",
                   result.returncode, result.stdout)
         if result.returncode != 0:
@@ -140,23 +148,37 @@ def _adb(argv, timeout, echo=True):
     log.debug("Running: %s", " ".join(str(c) for c in argv))
     if echo:
         print(f"  -> {' '.join(str(c) for c in argv)}")
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    log.debug("adb %s rc=%s stdout=%r", argv[1], result.returncode, result.stdout)
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if echo:
+            print(f"  <- timed out after {timeout}s")
+        return ""
+    output = f"{result.stdout or ''}{result.stderr or ''}"
+    log.debug("adb %s rc=%s output=%r", argv[1], result.returncode, output)
     if echo:
-        print(f"  <- {result.stdout.strip()}")
-    return result.stdout
+        print(f"  <- {output.strip()}")
+    return output
 
 
-def run_adb_pair(ip, port, code):
-    """Run adb pair command. Returns True on success."""
-    stdout = _adb([ADB_PATH, "pair", f"{ip}:{port}", code], 15)
-    return "Successfully paired" in stdout
+def run_adb_pair(ip, port, code, echo=True, *, on_error=None):
+    """Return pairing success; optionally send failure text to a quiet caller."""
+    output = _adb([ADB_PATH, "pair", f"{ip}:{port}", code], 15, echo=echo)
+    if "Successfully paired" in output:
+        return True
+    if on_error is not None:
+        on_error(output.strip())
+    return False
+
+
+def _connect_output(ip, port, timeout=10, echo=True):
+    return _adb([ADB_PATH, "connect", f"{ip}:{port}"], timeout, echo=echo)
 
 
 def run_adb_connect(ip, port, timeout=10, echo=True):
     """Run adb connect command. Returns True on success."""
-    stdout = _adb([ADB_PATH, "connect", f"{ip}:{port}"], timeout, echo=echo)
-    return "connected to" in stdout
+    return "connected to" in _connect_output(ip, port, timeout, echo)
 
 
 def run_adb_disconnect(ip: str, short_name: str | None = None) -> list[str]:
@@ -228,73 +250,134 @@ def connect_with_retries(ip, port, retries=3, delay=1.0, echo=True):
             if echo:
                 print(f"  Retry {attempt}/{retries-1}...")
             time.sleep(delay)
-        if run_adb_connect(ip, port, echo=echo):
+        output = _connect_output(ip, port, echo=echo)
+        if re.search(r"cannot resolve host|no such host|failed:.*unable to resolve",
+                     output, re.IGNORECASE):
+            return False
+        if "connected to" in output:
             return True
     return False
 
 
-def scan_for_adb_port(ip, timeout=15):
-    """Scan likely port ranges for ADB connection.
-    Uses parallel threads to try multiple ports quickly.
-    Returns port number on success, None on failure."""
-    from concurrent.futures import ThreadPoolExecutor
+def _scan_capacity():
+    # Windows SelectSelector supports 512 sockets. Leave descriptor room
+    # for adb pipes, zeroconf and the selector itself on Unix.
+    try:
+        import resource
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY:
+            return max(1, min(480, soft - 32))
+    except (ImportError, OSError, ValueError):
+        pass
+    return 480
 
-    # Ports to try: common defaults + likely range
-    common_ports = [5555, 5556]
-    range_ports = list(range(30000, 48001, 100))  # Sample every 100th port first
-    all_ports = common_ports + range_ports
 
-    found_port = [None]
-    lock = threading.Lock()
-    stop_event = threading.Event()
-
-    def _try_port(port, gate, slot):
-        if gate.is_set():
-            return
+def _scan_socket(deadline, can_drain=False):
+    """On exhaustion, free pending sockets first or pace retries."""
+    while True:
         try:
-            if run_adb_connect(ip, port, timeout=3, echo=False):
-                with lock:
-                    if slot[0] is None:
-                        slot[0] = port
-                        gate.set()
-        except Exception:
-            pass
+            return socket.socket()
+        except OSError:
+            remaining = deadline - time.monotonic()
+            if can_drain or remaining <= 0:
+                return None
+            time.sleep(min(0.02, remaining))
 
-    print(f"  Scanning {len(all_ports)} ports (timeout {timeout}s)...")
-    with ThreadPoolExecutor(max_workers=20) as pool:
-        futures = [pool.submit(_try_port, p, stop_event, found_port)
-                   for p in all_ports]
-        deadline = time.time() + timeout
-        while time.time() < deadline and found_port[0] is None:
-            time.sleep(0.5)
-        stop_event.set()
 
-    coarse_result = found_port[0]
+def _sweep(ip, deadline, verify):
+    capacity = _scan_capacity()
+    port = 32768
+    pending = (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY,
+               getattr(errno, 'WSAEWOULDBLOCK', 10035))
+    with selectors.DefaultSelector() as selector:
+        while port < 61000 and time.monotonic() < deadline:
+            sockets = set()
+            try:
+                while len(sockets) < capacity and port < 61000:
+                    if time.monotonic() >= deadline:
+                        return None
+                    sock = _scan_socket(deadline, can_drain=bool(sockets))
+                    if sock is None:
+                        # Leave port unchanged for the next batch.
+                        break
+                    try:
+                        sock.setblocking(False)
+                        result = sock.connect_ex((ip, port))
+                        if result in pending:
+                            selector.register(sock, selectors.EVENT_WRITE, port)
+                            sockets.add(sock)
+                    finally:
+                        if sock not in sockets:
+                            sock.close()
+                    if result == 0 and verify(port):
+                        return port
+                    port += 1
 
-    if not coarse_result:
+                # Windows can retry refusals. Bound a whole batch, and
+                # process writable sockets immediately, including errors.
+                until = min(deadline, time.monotonic() + 0.125)
+                while sockets:
+                    remaining = until - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    ready = selector.select(remaining)
+                    if not ready:
+                        break
+                    for key, _ in ready:
+                        sock = key.fileobj
+                        selector.unregister(sock)
+                        sockets.remove(sock)
+                        with sock:
+                            error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        if not error and verify(key.data):
+                            return key.data
+            finally:
+                for sock in sockets:
+                    selector.unregister(sock)
+                    sock.close()
+    return None
+
+
+def scan_for_adb_port(ip, timeout=4):
+    """Verify common ports, adb mDNS and ephemeral ports within one budget."""
+    if not isinstance(ip, str) or timeout <= 0:
+        return None
+    try:
+        if str(ipaddress.IPv4Address(ip)) != ip:
+            return None
+    except ValueError:
         return None
 
-    print(f"  Found ADB on port {coarse_result}")
-    if coarse_result in common_ports:
-        return coarse_result
+    deadline = time.monotonic() + min(timeout, 15)
 
-    # Do a finer scan around the found port
-    fine_start = max(30000, coarse_result - 50)
-    fine_end = min(48000, coarse_result + 50)
-    # Refine the scan with a fresh event to avoid races with lingering coarse threads
-    fine_ports = list(range(fine_start, fine_end + 1))
-    fine_event = threading.Event()
-    fine_found = [None]
+    def verify(port):
+        remaining = deadline - time.monotonic()
+        return remaining > 0 and run_adb_connect(ip, port, timeout=remaining, echo=False)
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        futures = [pool.submit(_try_port, p, fine_event, fine_found)
-                   for p in fine_ports]
-        deadline = time.time() + 5
-        while time.time() < deadline and fine_found[0] is None:
-            time.sleep(0.2)
-        fine_event.set()
+    try:
+        for port in (5555, 5556):
+            probe = _scan_socket(deadline)
+            if probe is None:
+                return None
+            with probe as sock:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                sock.settimeout(min(0.25, remaining))
+                opened = sock.connect_ex((ip, port)) == 0
+            if opened and verify(port):
+                return port
 
-    if fine_found[0]:
-        return fine_found[0]
-    # Fine scan failed — fall back to coarse result
-    return coarse_result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        for _, host, port in mdns_services(timeout=min(5, remaining)):
+            if host == ip:
+                if verify(port):
+                    return port
+                break
+        if time.monotonic() < deadline:
+            return _sweep(ip, deadline, verify)
+    except OSError as exc:
+        log.debug("ADB port discovery failed: %s", exc)
+    return None

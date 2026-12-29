@@ -84,7 +84,7 @@ def test_print_device_list_row_uses_format_label(capsys):
     _print_device_list([REC(ident)])
     out = capsys.readouterr().out
     assert ('  1. Samsung S21 (SM-G9960) · 192.168.1.19'
-            '   Paired') in out, out
+            '   Ready') in out, out
 
 
 def test_curses_row_uses_format_label():
@@ -111,7 +111,7 @@ def test_curses_row_uses_format_label():
         _curses_selection(devices)
 
     expected = ('> [ ] 1. Samsung S21 (SM-G9960) · '
-                '192.168.1.19   Paired\n')
+                '192.168.1.19   Ready\n')
     assert expected in rows, rows
 
 
@@ -289,7 +289,7 @@ def test_cli_calls_enrich_right_after_discovery():
     """cli.main enriches immediately after discovery and feeds the
     enriched list on to routing (single-device path here)."""
     order = []
-    devices = [('1.2.3.4', 'A', False, False, None, None)]
+    devices = [('1.2.3.4', 'A', True, True, 5555, None, ('1.2.3.4:5555',))]
 
     def fake_discover(**kw):
         order.append('discovery')

@@ -14,3 +14,6 @@ docs/*
 !docs/README.md
 !docs/architecture/
 !docs/configuration/
+
+# git worktrees (isolated workspaces)
+.worktrees/

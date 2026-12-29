@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import os
 
@@ -127,15 +128,65 @@ def test_display_qr_ascii_centering_unchanged():
 
 
 from adb_wifi_connect.connect import is_device_connected, run_adb_pair, run_adb_connect
+from adb_wifi_connect import adb
+
+
+def test_adb_returns_and_echoes_both_streams(capsys):
+    error = "error: Failed: Unable to start pairing client.\n"
+    result = subprocess.CompletedProcess([], 1, "pairing\n", error)
+    with patch('adb_wifi_connect.adb.subprocess.run', return_value=result) as run:
+        assert adb._adb(["adb", "pair"], 15) == "pairing\n" + error
+    assert "<- pairing\n" + error in capsys.readouterr().out
+    assert run.call_args[1]["encoding"] == "utf-8"
+    assert run.call_args[1]["errors"] == "replace"
+
+
+def test_adb_timeout(capsys):
+    with patch('adb_wifi_connect.adb.subprocess.run',
+               side_effect=subprocess.TimeoutExpired("adb", 3)):
+        assert adb._adb(["adb", "connect"], 3) == ""
+    assert "<- timed out after 3s" in capsys.readouterr().out
+
+
+def test_quiet_pair_preserves_failure_reason(capsys):
+    reasons = []
+    result = subprocess.CompletedProcess([], 1, "", "error: pairing failed\n")
+    with patch('adb_wifi_connect.adb.subprocess.run', return_value=result):
+        assert run_adb_pair("1.2.3.4", 37000, "123456", echo=False,
+                            on_error=reasons.append) is False
+    assert reasons == ["error: pairing failed"]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("stdout, stderr, attempts", [
+    ("Cannot resolve host", "", 1),
+    ("", "No such host is known", 1),
+    ("", "FAILED: target: Unable to resolve address", 1),
+    ("failed: connection refused", "", 3),
+])
+def test_connect_retry_count(stdout, stderr, attempts):
+    result = subprocess.CompletedProcess([], 1, stdout, stderr)
+    with patch('adb_wifi_connect.adb.subprocess.run', return_value=result) as run:
+        assert adb.connect_with_retries("1.2.3.4", 5555, delay=0) is False
+    assert run.call_count == attempts
 
 
 def test_is_device_connected_true():
     with patch('subprocess.run') as mock_run:
-        mock_run.return_value = MagicMock(
-            stdout="List of devices attached\n192.168.1.170:5555 device\n",
-            returncode=0
-        )
+        mock_run.side_effect = [
+            MagicMock(stdout="List of devices attached\n192.168.1.170:5555\tdevice\n"),
+            MagicMock(stdout="ok\n", returncode=0),
+        ]
         assert is_device_connected("192.168.1.170") == 5555
+    assert [c[0][0][1:] for c in mock_run.call_args_list] == [
+        ["devices"], ["-s", "192.168.1.170:5555", "shell", "echo", "ok"]]
+
+
+def test_is_device_connected_ignores_unrelated_and_offline_rows():
+    rows = "11.2.3.4:5555\tdevice\n1.2.3.4:5555\toffline\n1.2.3.4:5556\tdeviceX\n"
+    with patch('subprocess.run', return_value=MagicMock(stdout=rows, returncode=0)) as run:
+        assert is_device_connected("1.2.3.4") is None
+    assert run.call_count == 1
 
 
 def test_is_device_connected_false():
@@ -414,7 +465,8 @@ def test_connect_single_device_reuses_live_mdns_transport():
     mock_serials.assert_called_once_with()
     mock_run.assert_called_once_with(
         [ADB_PATH, "-s", serial, "shell", "echo", "test"],
-        capture_output=True, text=True, timeout=5)
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=5)
     # no duplicate transport, no port work
     mock_connect.assert_not_called()
     mock_retries.assert_not_called()
@@ -449,6 +501,7 @@ def test_connect_single_device_qr_wait_printes_no_countdown(capsys):
                                        manual=False)
     assert result == "1.2.3.4:5555"
     mock_start.assert_called_once()
+    mock_start.return_value.stop.assert_called_once()
     mock_wait.assert_called_once()
     # no explicit timeout handed to the wait — it is timerless now
     assert "timeout" not in mock_wait.call_args.kwargs

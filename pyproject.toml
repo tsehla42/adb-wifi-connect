@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "adb-wifi-connect"
-version = "1.0.0"
+version = "1.1.0"
 description = "Pair and connect to Android devices via WiFi ADB using QR code or manual pairing"
 requires-python = ">=3.7"
 dependencies = []

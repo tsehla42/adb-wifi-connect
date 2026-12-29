@@ -41,17 +41,21 @@ delete it so it doesn't shadow the real command.
 **Optional extras:** `qr` (terminal QR), `mdns` (auto-discovery),
 `sixel` (pixel QR rendering), `all` (everything).
 
+**Single file:** from a checkout, `scripts/build-zipapp.sh` builds
+`dist/awc.pyz` with QR and mDNS support bundled (no Sixel). Run it with
+`python dist/awc.pyz`. The build needs Bash, `pip` and network access.
+
 **Requirements:** Python 3.7+, `adb` (Android platform-tools) on PATH —
 or point at it with `--adb-path`.
 
 ## Usage
 
 ```bash
-# Interactive — discovers devices; a single ready phone connects
-# immediately (--wait keeps the Enter prompt instead)
+# Interactive — only a single Connected phone skips the Enter prompt.
+# Ready means Wireless debugging is on; the phone may still need pairing.
 awc
 
-# Connect to all discovered devices
+# Connect to all discovered devices without selection or Enter confirmation
 awc --all
 
 # List discovered devices without connecting
@@ -69,7 +73,7 @@ awc --manual
 # Skip pairing (already paired)
 awc --skip-pair
 
-# Linger at the single-device prompt instead of auto-connecting
+# Keep the prompt even for a single Connected phone
 # (keeps the QR up to pair another phone)
 awc --wait
 
@@ -85,7 +89,7 @@ awc --direct 8.8.8.8:5555             # already-paired device, explicit port
 awc --direct 8.8.8.8:37000 123456     # quick pair (port = pairing port), then connect
 awc --direct 10.0.0.5:37000 123456 --port 41234   # remote: both ports explicit
 
-# Verbose output: every adb command, mDNS event
+# Verbose output: adb pair/connect/disconnect commands and results, mDNS events
 awc --debug
 
 # QR rendering: plain ASCII (default), auto-detect Sixel, or force Sixel
@@ -111,7 +115,7 @@ awc --watch
 awc --watch --ip 192.168.1.100 --skip-pair
 
 # Watch and launch scrcpy on every (re)connect
-awc --watch --on-connect scrcpy
+awc --watch --on-connect 'scrcpy -s $AWC_TARGET &'
 ```
 
 Ctrl+C stops cleanly.
@@ -123,11 +127,14 @@ connect (one-shot and watch mode). The connected `ip:port` is exposed
 as `$AWC_TARGET`:
 
 ```bash
-awc --watch --on-connect 'adb -s $AWC_TARGET logcat'
+awc --watch --on-connect 'adb -s $AWC_TARGET logcat > /tmp/phone.log &'
 awc --on-connect 'echo connected to $AWC_TARGET > /tmp/phone'
 ```
 
-Hook failures are reported but never kill the tool.
+`awc` waits for the command and stops it after 60 seconds, so end
+long-running commands with `&` as above. In Windows `cmd.exe`, use
+`start` and `%AWC_TARGET%` instead. Hook failures are reported but never
+kill the tool.
 
 ## Direct / remote mode
 
@@ -144,7 +151,7 @@ network (mDNS never crosses the internet):
 | `awc --watch --direct 8.8.8.8:5555` | Connect, then keep reconnecting |
 
 Note: `--direct` takes its values **last** — put other flags before it.
-`--debug` shows every adb command, which is the point when you're
+`--debug` shows adb's pair and connect output, which is the point when you're
 figuring out *why* a connection fails. `--direct` conflicts with `--ip`.
 
 ## QR modes
@@ -196,7 +203,7 @@ flags, and extras.
 
 When multiple devices are found on the network:
 
-1. Script discovers all devices via mDNS and reads their names (best
+1. Script discovers devices via mDNS and reads connected phones' names (best
    effort — rows without a readable name still list)
 2. Shows interactive selection list (checkboxes, or numbered input when
    curses is unavailable); with a live QR session, the QR is redrawn
@@ -205,9 +212,10 @@ When multiple devices are found on the network:
 3. Already-connected devices shown with status
 4. Select the desired state and press Enter — checked devices get
    connected, **unchecked devices that are currently connected get
-   disconnected** (desired-state checkboxes)
+   disconnected** (desired-state checkboxes). Numbered input can only
+   add phones: connected phones stay selected, and Enter keeps them.
 
-**Scan wins:** if a phone scans the QR while this is on screen, that
+**Scan wins:** if a phone scans the QR while the checkboxes are on screen, that
 phone joins the run pre-checked — appended as a new row only when it
 isn't already in the list (an already-listed phone keeps its single
 row, never a duplicate) — the scan acts as confirm, no selection needed.
@@ -220,12 +228,14 @@ row, never a duplicate) — the scan acts as confirm, no selection needed.
 Found 2 devices:
 
   [x] 1. Samsung Galaxy S24 (SM-S921B) · 192.168.1.100:41234   Connected
-  [ ] 2. Google Pixel 7 (Pixel 7) · 192.168.1.101   Unpaired
+  [ ] 2. 192.168.1.101   Unpaired
 
   ↑/↓ move · Space toggle · Enter connect · scan the QR to add · Ctrl+C quit
 ```
 
-After confirming, each phone gets one named row, then a summary:
+Names are read only from connected phones, so the others show their IP.
+After you check both and confirm, each phone gets one named row, then a
+summary:
 
 ```
 Connecting 2 devices...
@@ -247,8 +257,9 @@ SUMMARY: Connected 2/2 devices
 - **`zeroconf`** (optional) — for mDNS auto-discovery of phone IP and ports
 - **`sixel` + Pillow** (optional) — for pixel QR rendering (`pip install ".[sixel]"`)
 
-Everything optional degrades gracefully — the tool works with none of them
-(manual pairing + numbered prompts only).
+Everything optional degrades gracefully. Without `zeroconf`, `awc` can only
+list phones adb already has connected; use `awc --direct` or `--ip` to pair
+or connect a new one with a pairing code.
 
 ## Documentation
 
@@ -273,7 +284,9 @@ Everything optional degrades gracefully — the tool works with none of them
 
 ### Connection resolution order
 
-explicit `--port` → mDNS connect-service → parallel port scan
-(30000–48000, coarse then fine) → common ports (5555/5556) → manual
-prompt. Every successful connect is verified with a real
-`adb shell` round-trip.
+Explicit `--port` (with `--ip` or `--direct`) takes priority. Otherwise `awc` tries the advertised
+connection port and mDNS discovery. The fallback scan checks 5555 and
+5556, then adb's mDNS records, then ports 32768–60999 in parallel.
+It stops at the first successful `adb connect` or when time runs out.
+The interactive flow can then ask for the port. Existing connections
+get an `adb shell echo ok` probe; only a failed probe triggers repair.

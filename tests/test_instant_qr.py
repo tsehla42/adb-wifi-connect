@@ -3,7 +3,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import patch, MagicMock
+from unittest.mock import ANY, patch, MagicMock
 
 import pytest
 
@@ -26,20 +26,26 @@ def test_start_pairing_session_renders_qr_immediately():
     assert not hasattr(session, "consumed")
 
 
-def test_session_listener_stores_scan_result(capsys):
+def test_session_listener_stores_scan_result(capsys, qr_name):
     """A scan lands on the queue AND fills result/done for the legacy
     wait_for_pairing(session.done) consumers; the listener stays silent."""
     from adb_wifi_connect.flow import start_pairing_session
     fake = _scripted_browse(pairing=[_svc_info("1.2.3.4", 37000, "pairing")],
                             connect=[_svc_info("1.2.3.4", 40000, "connect")])
     with patch('adb_wifi_connect.flow.display_qr'), \
-         patch('adb_wifi_connect.flow._browse', side_effect=fake), \
+         patch('adb_wifi_connect.flow.Zeroconf') as factory, \
+         patch('adb_wifi_connect.flow._browse', side_effect=fake) as browse, \
          patch('adb_wifi_connect.flow.run_adb_pair', return_value=True), \
          patch('adb_wifi_connect.flow.run_adb_connect', return_value=True), \
          patch('adb_wifi_connect.adb.read_identity', return_value=None):
         session = start_pairing_session(qr_mode="ascii")
         assert session.done.wait(timeout=3)
         _stop_listener(session)
+        session.stop()
+    factory.assert_called_once()
+    assert len(browse.call_args_list) >= 2
+    assert all(c.kwargs["zc"] is factory.return_value for c in browse.call_args_list)
+    factory.return_value.close.assert_called_once()
     assert session.result == ("1.2.3.4", 37000)
     out = capsys.readouterr().out
     assert "Listening for pairing service" not in out, \
@@ -50,11 +56,11 @@ def test_session_listener_stores_scan_result(capsys):
 
 def _svc_info(ip, port, kind):
     """A fake zeroconf ServiceInfo for a pairing/connect service record."""
-    return SimpleNamespace(server=ip, port=port,
+    return SimpleNamespace(server=ip, port=port, parsed_addresses=lambda version: [ip],
                            name=f"adb-PHONE01._adb-tls-{kind}._tcp.local.")
 
 
-def _silent_tick(types, timeout, on_info, grace=None):
+def _silent_tick(types, timeout, on_info, grace=None, zc=None, stop_event=None):
     """A flow._browse stand-in: block briefly like a real empty tick,
     find nothing (capped so tests can join the listener fast)."""
     time.sleep(min(timeout, 0.05))
@@ -77,7 +83,7 @@ def _scripted_browse(pairing=(), connect=()):
     pairing = list(pairing)
     connect = list(connect)
 
-    def browse(types, timeout, on_info, grace=None):
+    def browse(types, timeout, on_info, grace=None, zc=None, stop_event=None):
         from adb_wifi_connect.mdns import MDNS_TYPE
         if MDNS_TYPE in types:
             if pairing:
@@ -91,7 +97,119 @@ def _scripted_browse(pairing=(), connect=()):
     return browse
 
 
-def test_session_scan_queues_scanned_event(capsys):
+@pytest.fixture
+def qr_name():
+    with patch("adb_wifi_connect.flow.generate_device_name", return_value="adb-PHONE01"):
+        yield
+
+
+def _listen_records(session, records):
+    """Drive exactly one listener tick per record without starting a thread."""
+    records = iter(records)
+
+    def browse(types, timeout, on_info, zc=None, stop_event=None):
+        info = next(records, None)
+        if info is None:
+            session._stop.set()
+        else:
+            on_info(types[0], info)
+
+    with patch("adb_wifi_connect.flow._browse", side_effect=browse):
+        session._listen()
+
+
+def test_session_ignores_foreign_service(qr_name):
+    from adb_wifi_connect import flow
+    session = flow.PairingSession()
+    other = _svc_info("1.2.3.8", 37000, "pairing")
+    other.name = "other_phone._adb-tls-pairing._tcp.local."
+    mine = _svc_info("1.2.3.9", 37000, "pairing")
+    with patch.object(flow, "run_adb_pair", return_value=False) as pair:
+        _listen_records(session, [other])
+        pair.assert_not_called()
+        session = flow.PairingSession()
+        _listen_records(session, [mine])
+    pair.assert_called_once_with("1.2.3.9", 37000, session.pair_code,
+                                 echo=False, on_error=ANY)
+
+
+@pytest.mark.parametrize("reason", ["error: rejected", ""])
+def test_pair_failure_reason_reaches_both_waits(reason, capsys):
+    from adb_wifi_connect import cli, flow
+    session = flow.PairingSession()
+    info = _svc_info("1.2.3.9", 37000, "pairing")
+    info.name = session.pair_name + "._adb-tls-pairing._tcp.local."
+
+    def fail(*args, **kwargs):
+        if "on_error" in kwargs:
+            kwargs["on_error"](reason)
+        return False
+
+    with patch.object(flow, "run_adb_pair", side_effect=fail):
+        _listen_records(session, [info])
+    event = session.events.get_nowait()
+    assert event["kind"] == "scan-failed"
+    assert event["reason"] == (reason or "No response from adb")
+    assert not capsys.readouterr().out
+    session.events.put(event)
+    cli._drain_scan_events(session)
+    session.events.put(event)
+    with patch.object(flow, "poll_stdin", return_value=True), \
+         patch("sys.stdin.readline", return_value="\n"):
+        assert flow.wait_for_scanned_event(session) == "manual"
+    assert capsys.readouterr().out.count("Pairing failed: " + event["reason"]) == 2
+
+
+def test_known_port_precedes_browse():
+    from adb_wifi_connect import flow
+    with patch.object(flow, "is_device_connected", return_value=None), \
+         patch.object(flow, "discover_connection_port", return_value=(None, None)) as browse, \
+         patch.object(flow, "scan_for_adb_port", return_value=5555), \
+         patch.object(flow, "connect_with_retries", return_value=True) as connect:
+        target = flow.connect_single_device("1.2.3.4", paired=True, connect_port=41000)
+    browse.assert_not_called()
+    assert connect.call_args.args == ("1.2.3.4", 41000)
+    assert target == "1.2.3.4:41000"
+
+
+def test_foreign_connect_record_never_changes_target():
+    from adb_wifi_connect import flow
+    with patch.object(flow, "is_device_connected", return_value=None), \
+         patch.object(flow, "discover_connection_port", return_value=("1.2.3.9", 41000)) as browse, \
+         patch.object(flow, "scan_for_adb_port", return_value=5555) as scan, \
+         patch.object(flow, "connect_with_retries", return_value=True) as connect:
+        target = flow.connect_single_device("1.2.3.4", paired=True)
+    browse.assert_called_once_with(timeout=10, ip="1.2.3.4")
+    connect.assert_not_called()
+    assert scan.call_args.args == ("1.2.3.4",)
+    assert target == "1.2.3.4:5555"
+
+
+def test_session_zeroconf_startup_error_keeps_manual_fallback():
+    from adb_wifi_connect import flow
+    with patch.object(flow, "Zeroconf", side_effect=OSError("bind failed")), \
+         patch.object(flow, "display_qr"), patch.object(flow, "_browse") as browse:
+        session = flow.start_pairing_session()
+        session.stop()
+    browse.assert_not_called()
+
+
+def test_stop_during_pair_skips_connect_on_closed_zeroconf(qr_name):
+    from adb_wifi_connect import flow
+    session = flow.PairingSession()
+    info = _svc_info("1.2.3.9", 37000, "pairing")
+
+    def pair(*args, **kwargs):
+        session.stop()
+        return True
+
+    with patch.object(flow, "run_adb_pair", side_effect=pair), \
+         patch.object(session, "_connect_port_for", return_value=None) as connect:
+        session._serve_scan(info, "1.2.3.9")
+    connect.assert_not_called()
+
+
+def test_session_scan_queues_scanned_event(capsys, qr_name):
     """One scan -> pair, connect, read identity, queue a full 'scanned'
     event with every payload key, and record result/done."""
     from adb_wifi_connect.flow import start_pairing_session
@@ -124,7 +242,8 @@ def test_session_scan_queues_scanned_event(capsys):
         "target": "1.2.3.9:40000",
         "identity": identity,
     }
-    mock_pair.assert_called_once_with("1.2.3.9", 37000, session.pair_code)
+    mock_pair.assert_called_once_with("1.2.3.9", 37000, session.pair_code,
+                                      echo=False, on_error=ANY)
     mock_connect.assert_called_once_with("1.2.3.9", 40000, echo=False)
     mock_ident.assert_called_once_with("1.2.3.9:40000")
     assert session.result == ("1.2.3.9", 37000)
@@ -134,7 +253,7 @@ def test_session_scan_queues_scanned_event(capsys):
         "the session listener must be silent (no banner)"
 
 
-def test_session_scan_failure_event_allows_retry():
+def test_session_scan_failure_event_allows_retry(qr_name):
     """A failed pairing queues {'kind': 'scan-failed', 'ip': ...} and the
     listener keeps running — the very next scan still lands 'scanned'."""
     from adb_wifi_connect.flow import start_pairing_session
@@ -142,7 +261,7 @@ def test_session_scan_failure_event_allows_retry():
     pairing_a = _svc_info("1.2.3.9", 37000, "pairing")
     pairing_b = _svc_info("1.2.3.9", 37001, "pairing")
     connect_b = _svc_info("1.2.3.9", 40000, "connect")
-    fake = _scripted_browse(pairing=[pairing_a, pairing_b],
+    fake = _scripted_browse(pairing=[pairing_a, pairing_a, pairing_b],
                             connect=[connect_b])
 
     with patch('adb_wifi_connect.flow.display_qr'), \
@@ -160,7 +279,9 @@ def test_session_scan_failure_event_allows_retry():
         finally:
             _stop_listener(session)
 
-    assert first == {"kind": "scan-failed", "ip": "1.2.3.9"}
+    assert [c.args[1] for c in mock_pair.call_args_list] == [37000, 37001]
+    assert first == {"kind": "scan-failed", "ip": "1.2.3.9",
+                     "reason": "No response from adb"}
     assert second["kind"] == "scanned"
     assert second["ip"] == "1.2.3.9"
     assert second["port"] == 40000
@@ -172,11 +293,48 @@ def test_session_scan_failure_event_allows_retry():
             "both pair attempts must use the session's code"
 
 
+@pytest.mark.parametrize("connecting", [False, True])
+def test_stop_interrupts_browse_and_cancels_before_close(connecting):
+    from adb_wifi_connect import flow, mdns
+
+    active = threading.Event()
+    order = []
+    zc = MagicMock()
+    zc.close.side_effect = lambda: order.append("close")
+    session = flow.PairingSession()
+
+    def browser(shared, kind, listener):
+        handle = MagicMock()
+        handle.cancel.side_effect = lambda: order.append("cancel")
+        active.set()
+        return handle
+
+    with patch.object(flow, "Zeroconf", return_value=zc), \
+         patch.object(flow, "display_qr"), \
+         patch.object(flow, "_browse", mdns._browse), \
+         patch.object(mdns, "ServiceBrowser", side_effect=browser), \
+         patch.object(flow, "run_adb_pair", return_value=True):
+        if connecting:
+            info = _svc_info("1.2.3.9", 37000, "pairing")
+            session._next_pairing_service = MagicMock(return_value=(info, "1.2.3.9"))
+        session.start()
+        try:
+            assert active.wait(1)
+        finally:
+            started = time.monotonic()
+            session.stop()
+            session.stop()
+            session._thread.join(1)
+        assert order == ["cancel", "close"]
+        assert not session._thread.is_alive()
+        assert time.monotonic() - started < 1
+
+
 def test_session_stop_ends_listener():
     """stop() is idempotent and the listener exits within one browse tick."""
     from adb_wifi_connect.flow import SCAN_TICK, start_pairing_session
 
-    def slow_browse(types, timeout, on_info, grace=None):
+    def slow_browse(types, timeout, on_info, grace=None, zc=None, stop_event=None):
         time.sleep(0.05)  # silent tick: nothing found
 
     with patch('adb_wifi_connect.flow.display_qr'), \
@@ -234,7 +392,7 @@ def test_start_without_zeroconf_prints_install_hint(capsys):
 
 # --- result is set on FIRST success (binding contract) ---
 
-def test_session_result_keeps_first_successful_scan():
+def test_session_result_keeps_first_successful_scan(qr_name):
     """Two successful scans queue two 'scanned' events, but result keeps
     the FIRST scan's (ip, pairing_port) — first-wins, never overwritten."""
     from adb_wifi_connect.flow import start_pairing_session
@@ -392,6 +550,7 @@ def test_scanned_event_before_selection_connects_and_exits(capsys):
         from adb_wifi_connect.cli import main
         result = main()
     assert result == "9.9.9.9:41234"
+    session.stop.assert_called_once()
     mock_select.assert_not_called()
     mock_connect.assert_not_called()
     out = capsys.readouterr().out
@@ -467,12 +626,167 @@ def test_single_device_prompt_enter_connects_without_qr_wait(capsys):
     assert "\nConnected: Google Pixel 9 (Pixel 9) · 1.2.3.4:41234" in out, out
 
 
-def test_single_device_ready_connects_eagerly_without_prompt(capsys):
-    """TTY, no --wait, one READY record (connected/paired): connect
+@pytest.mark.parametrize("ready", [True, False], ids=["ready", "unpaired"])
+def test_non_tty_disconnected_requires_explicit_action(ready, capsys):
+    from adb_wifi_connect.cli import main
+    rec = ("1.2.3.4", "X1", False, ready, 41234 if ready else None, None, ())
+    with patch("sys.argv", ["awc"]), \
+         patch("sys.stdin.isatty", return_value=False), \
+         patch("adb_wifi_connect.cli.discover_all_phones", return_value=[rec]), \
+         patch("adb_wifi_connect.adb.warm_adb"), \
+         patch("adb_wifi_connect.cli.connect_single_device", return_value=None) as connect, \
+         pytest.raises(SystemExit) as exc:
+        main()
+    connect.assert_not_called()
+    assert exc.value.code == 1
+    assert "--ip 1.2.3.4 --skip-pair" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_ready_rejected_by_phone_reaches_pairing(tty):
+    from adb_wifi_connect import cli, flow
+    devices = [("1.2.3.4", "X1", False, True, 41234, None, ())]
+    if not tty:
+        devices.append(("1.2.3.5", "X2", True, True, 41235, None, ()))
+    session = _event_session()
+    with patch("sys.argv", ["awc"] if tty else ["awc", "--all"]), \
+         patch("sys.stdin.isatty", return_value=tty), \
+         patch("sys.stdin.readline", return_value="\n"), \
+         patch.object(cli, "poll_stdin", return_value=True) as poll, \
+         patch.object(cli, "start_pairing_session", return_value=session), \
+         patch.object(cli, "discover_all_phones", return_value=devices), \
+         patch.object(cli, "enrich_devices", side_effect=list), \
+         patch("adb_wifi_connect.adb.warm_adb"), \
+         patch("adb_wifi_connect.adb.connected_serials", return_value=[]), \
+         patch("adb_wifi_connect.adb.read_identity", return_value=None), \
+         patch.object(flow, "is_device_connected", side_effect=lambda ip: 41235 if ip.endswith(".5") else None), \
+         patch.object(flow, "run_adb_connect", return_value=False) as attempt, \
+         patch.object(flow, "wait_for_scanned_event", return_value="manual") as wait, \
+         patch.object(flow, "ask_pairing_code", return_value="123456"), \
+         patch.object(flow, "ask_pairing_port", return_value=37000), \
+         patch.object(flow, "run_adb_pair", return_value=True) as pair, \
+         patch.object(flow, "connect_with_retries", side_effect=lambda *a, **kw: pair.called), \
+         patch.object(flow, "discover_connection_port", return_value=(None, None)), \
+         patch.object(flow, "scan_for_adb_port", return_value=None), \
+         patch.object(flow, "ask_connection_port", return_value=41234):
+        result = cli.main()
+    assert "1.2.3.4:41234" in result
+    pair.assert_called_once_with("1.2.3.4", 37000, "123456")
+    attempt.assert_called_once_with("1.2.3.4", 41234, echo=False)
+    if tty:
+        poll.assert_called_once()
+        wait.assert_called_once_with(session)
+
+
+def test_ready_accepts_known_port_without_pairing():
+    from adb_wifi_connect import flow
+    with patch.object(flow, "is_device_connected", return_value=None), \
+         patch.object(flow, "run_adb_connect", return_value=True) as attempt, \
+         patch("sys.stdin.isatty", return_value=False), \
+         patch("builtins.input", side_effect=AssertionError("unneeded pairing")), \
+         patch.object(flow, "run_on_connect") as hook:
+        assert flow.connect_single_device("1.2.3.4", connect_port=41234) == "1.2.3.4:41234"
+    attempt.assert_called_once_with("1.2.3.4", 41234, echo=False)
+    hook.assert_called_once_with(None, "1.2.3.4:41234")
+
+
+def test_ready_piped_eof_is_clean_failure(capsys):
+    from adb_wifi_connect import cli, flow
+    rec = ("1.2.3.4", "X1", False, True, 41234, None, ())
+    with patch("sys.argv", ["awc", "--all"]), \
+         patch("sys.stdin.isatty", return_value=False), \
+         patch.object(cli, "discover_all_phones", return_value=[rec]), \
+         patch("adb_wifi_connect.adb.warm_adb"), \
+         patch("adb_wifi_connect.adb.connected_serials", return_value=[]), \
+         patch("adb_wifi_connect.adb.read_identity", return_value=None), \
+         patch.object(flow, "is_device_connected", return_value=None), \
+         patch.object(flow, "run_adb_connect", return_value=False), \
+         patch.object(flow, "connect_with_retries", return_value=True), \
+         patch("builtins.input", side_effect=EOFError), pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    assert "pairing code" in capsys.readouterr().out.lower()
+
+
+@pytest.mark.parametrize("choice", [KeyboardInterrupt, "invalid", "9"])
+def test_cancel_fallback_ignores_queued_scan(choice):
+    from adb_wifi_connect import cli
+    session = _event_session()
+    devices = [("1.2.3.4", "A", True), ("1.2.3.5", "B", True)]
+
+    def answer():
+        session.events.put(_scanned_event())
+        if choice is KeyboardInterrupt:
+            raise KeyboardInterrupt
+        return choice
+
+    with patch.dict("sys.modules", {"curses": None}), \
+         patch("sys.argv", ["awc"]), patch("sys.stdin.isatty", return_value=True), \
+         patch.object(cli, "start_pairing_session", return_value=session), \
+         patch.object(cli, "discover_all_phones", return_value=devices), \
+         patch.object(cli, "enrich_devices", side_effect=list), \
+         patch("adb_wifi_connect.adb.warm_adb"), \
+         patch("adb_wifi_connect.adb.run_adb_disconnect", return_value=[]) as disconnect, \
+         patch.object(cli, "connect_single_device", return_value=None) as connect, \
+         patch("builtins.input", side_effect=answer), pytest.raises(SystemExit) as exc:
+        cli.main()
+    disconnect.assert_not_called()
+    connect.assert_not_called()
+    if choice is KeyboardInterrupt:
+        assert exc.value.code == 1
+
+
+def test_missing_adb_scan_failure_visible(capsys):
+    from adb_wifi_connect import cli, flow
+    session = flow.PairingSession()
+    info = _svc_info("1.2.3.4", 37000, "pairing")
+    with patch.object(flow, "run_adb_pair", side_effect=FileNotFoundError("adb missing")):
+        session._serve_scan(info, "1.2.3.4")
+    cli._early_scan_target(session, None)
+    assert "Pairing failed: adb missing" in capsys.readouterr().out
+
+
+def test_non_tty_explicit_all_connects_single_ready_device():
+    from adb_wifi_connect.cli import main
+    rec = ("1.2.3.4", "X1", False, True, 41234, None, ())
+    with patch("sys.argv", ["awc", "--all"]), \
+         patch("sys.stdin.isatty", return_value=False), \
+         patch("adb_wifi_connect.cli.discover_all_phones", return_value=[rec]), \
+         patch("adb_wifi_connect.adb.warm_adb"), \
+         patch("adb_wifi_connect.adb.read_identity", return_value=None), \
+         patch("adb_wifi_connect.cli.connect_single_device",
+               return_value="1.2.3.4:41234") as connect:
+        assert main() == "1.2.3.4:41234"
+    connect.assert_called_once()
+
+
+@pytest.mark.parametrize("ready, status", [(True, "Ready"), (False, "Unpaired")])
+def test_single_device_without_live_serial_waits_for_qr(ready, status, capsys):
+    from adb_wifi_connect.cli import main
+    rec = ("1.2.3.4", "X1", False, ready, 41234 if ready else None, None, ())
+    with patch("sys.argv", ["awc"]), \
+         patch("sys.stdin.isatty", return_value=True), \
+         patch("adb_wifi_connect.cli.start_pairing_session", return_value=_event_session()), \
+         patch("adb_wifi_connect.cli.discover_all_phones", return_value=[rec]), \
+         patch("adb_wifi_connect.adb.warm_adb"), \
+         patch("adb_wifi_connect.adb.connected_serials", return_value=set()), \
+         patch("adb_wifi_connect.flow.run_adb_connect", return_value=False) as dial, \
+         patch("adb_wifi_connect.cli.connect_single_device", return_value=None) as connect, \
+         patch("adb_wifi_connect.cli.poll_stdin", side_effect=KeyboardInterrupt), \
+         pytest.raises(KeyboardInterrupt):
+        main()
+    connect.assert_not_called()
+    dial.assert_not_called()
+    out = capsys.readouterr().out
+    assert status in out and "scan the QR" in out
+
+
+def test_single_device_connected_connects_eagerly_without_prompt(capsys):
+    """TTY, no --wait, one connected record: connect
     immediately — no prompt, no Enter poll — with the session/record
     kwargs threading through exactly like the post-Enter call did."""
     rec = ("1.2.3.4", "X1", True, True, 41234,
-           {"brand": "google", "model": "Pixel 9"})
+           {"brand": "google", "model": "Pixel 9"}, ("1.2.3.4:41234",))
     session = _event_session()
     with patch('adb_wifi_connect.cli.start_pairing_session',
                return_value=session) as mock_start, \
@@ -870,11 +1184,11 @@ def test_warm_adb_runs_start_server_and_survives_missing_adb():
 
 # --- discovery grace default ---
 
-def test_discover_default_grace_is_one_second():
+def test_discover_default_grace_is_one_and_a_half_seconds():
     import inspect
     from adb_wifi_connect.mdns import discover_all_phones
     default = inspect.signature(discover_all_phones).parameters['grace'].default
-    assert default == 1.0, f"grace default is {default}, expected 1.0"
+    assert default == 1.5
 
 
 def test_zero_device_wait_ends_on_scan_event(capsys):
@@ -982,7 +1296,7 @@ def test_listener_browses_pairing_services_silently(capsys):
     assert call.args[0] == [MDNS_TYPE]
     assert call.args[1] == SCAN_TICK
     assert callable(call.args[2])
-    assert call.kwargs == {}, "silent tick takes no announce/timeout kwargs"
+    assert set(call.kwargs) == {"zc", "stop_event"}
     out = capsys.readouterr().out
     assert "Listening for pairing service" not in out, \
         "the session listener must be silent (no banner)"

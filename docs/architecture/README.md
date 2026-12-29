@@ -40,8 +40,10 @@ QR (t≈0)  →  discover  →  enrich  →  drain  →  route  →  pair  →  
 2. **Discover** — zeroconf listens on both ADB service types and returns
    7-tuples `(ip, short_name, is_connected, is_paired, connect_port,
    identity, serials)`; `identity` is a reserved None slot at discovery.
-   Returns after a 1s grace window from the first device seen (checked
-   on the 0.5s poll), so a slow responder can be missed. That's why the
+   The IP comes from the advertised IPv4 address; hostname lookup is only
+   a fallback, because Windows may not resolve `.local` names.
+   Each new accepted service restarts a quiet period (default 1.5s),
+   bounded by the discovery timeout. Slow replies can still be missed, so the
    browse result then goes through `merge_connected` with adb's own view
    (`adb devices` + `adb mdns services`). Slot 6 gets each phone's live
    serials (`ip:port` first, then `adb-<short>._adb-tls-connect._tcp`),
@@ -49,14 +51,15 @@ QR (t≈0)  →  discover  →  enrich  →  drain  →  route  →  pair  →  
    own connected record. One phone listed twice by adb collapses to one
    record, and USB/emulator serials are ignored. A phone adb already
    has connected is therefore never missing from the list, even without
-   zeroconf installed. Status column priority: Connected > Paired >
+   zeroconf installed. Status column priority: Connected > Ready >
    Unpaired > Not connected.
-3. **Enrich** — `enrich_devices()` fills `identity` (slot 5) for paired
+3. **Enrich** — the CLI calls `enrich_devices()` for connected
    records right after discovery: one `adb devices` snapshot, then
-   parallel best-effort reads over the live serial (connecting a paired
-   device first if needed, 3s cap, quiet). Prints `Reading device names…`
+   parallel best-effort reads over the live serial into `identity`
+   (slot 5). Prints `Reading device names…`
    only when a candidate exists; never raises, never disconnects, never
-   mutates the discovery snapshots. `ui.format_label` turns identity into
+   mutates the discovery snapshots. Only connected records are passed in:
+   enriching a Ready one would dial it before the user chose it. `ui.format_label` turns identity into
    the row label: `Human Name (model) · <address>`, where the address is
    the first live adb serial when connected (what `adb -s` takes), else
    the bare ip; `awc -lv` adds each phone's serials, mDNS short name and
@@ -71,27 +74,35 @@ QR (t≈0)  →  discover  →  enrich  →  drain  →  route  →  pair  →  
    on screen, wait **indefinitely** for a verified scan (a stray Enter is
    consumed and discarded; Ctrl+C quits — no countdown anywhere).
    **`--list`**: print labels + status, exit. **1 device**: one status
-   line, then on a TTY an IMMEDIATE connect when the record is ready
-   (connected/paired) — no prompt; `--wait`, an unready record, or a
-   failed eager connect → Enter-to-connect prompt (scans drain while it
-   waits; a pipe connects straight away). **2+ devices**: the curses
+   line, then `--all` connects immediately. Otherwise, on a TTY
+   only a Connected record skips the prompt by default.
+   `--wait`, a disconnected phone or a failed eager connect keeps the
+   Enter prompt open while scans drain. **Breaking change for scripts:**
+   with piped stdin, plain `awc` exits 1 with guidance for a single
+   disconnected phone. Opt in with `--all` or target an already-paired
+   phone with `--ip IP --skip-pair`. **2+ devices**: the curses
    selector — which draws the session's QR above the list (see below)
    and treats a scan as confirm.
 6. **Select / desired state** — checkboxes on a TTY, numbered input
    otherwise; curses import/render failure falls back to numbered input.
-   Selection is **desired-state**: discovered but unchecked devices that
+   Numbered input only adds phones; connected rows stay selected.
+   Checkboxes set **desired state**: discovered but unchecked devices that
    are currently connected get `adb disconnect`ed **by exact serial**
    (`ip:` forms + the exact mDNS serial), and a `Disconnected:` line is
    printed only for serials adb really confirmed as removed.
-7. **Pair** — skipped with `--skip-pair`, and never reached for
-   already-paired records (`connect_single_device(paired=True)` skips the
-   QR wait entirely). Otherwise the live session's credentials are reused
+7. **Pair** — skipped with `--skip-pair` or a Connected record. A Ready
+   phone gets a quiet attempt on its advertised port. If it fails,
+   the live session's credentials are reused
    (never re-rendered); manual 6-digit code as fallback (see below).
 8. **Connect** — resolution order:
-   explicit `--port` → mDNS `_adb-tls-connect` port → parallel port scan
-   (coarse then fine) → common ports 5555/5556 → manual port prompt.
-9. **Verify** — `adb devices` entry is refreshed (disconnect + reconnect)
-   and confirmed with a real `adb shell echo test` round-trip.
+   explicit `--port` → known port → mDNS `_adb-tls-connect` port →
+   fallback scan (below) → common-port retry → manual port prompt.
+   A discovered phone already live under its mDNS-form serial is reused
+   first, after an `adb shell echo test`. A port gets up to three
+   attempts; an unresolvable host stops the retries.
+9. **Verify** — `is_device_connected()` probes existing IP transports
+   with `adb shell echo ok`. Only a failed probe triggers a disconnect,
+   reconnect and second probe.
 10. **Hook** — every success path runs `--on-connect` with `$AWC_TARGET`
     set to the connected `ip:port`.
 11. **Report** — the batch (2+ devices) prints one row per phone and a
@@ -99,8 +110,7 @@ QR (t≈0)  →  discover  →  enrich  →  drain  →  route  →  pair  →  
     `connect_single_device(quiet=True)`, which drops its own progress
     chatter (`Already connected` / `Connecting to` / `Connected` / adb
     `->`/`<-` echoes / retries — `--debug` still logs the commands).
-    Interactive pairing output and the port-scan fallback progress still
-    print. Names come from the enrichment identity, else one
+    Interactive pairing prompts still print. Names come from the enrichment identity, else one
     `read_identity` over the new target (`cli._identity_for`).
 
     ```
@@ -123,10 +133,11 @@ QR (t≈0)  →  discover  →  enrich  →  drain  →  route  →  pair  →  
 | Type | Meaning |
 |------|---------|
 | `_adb-tls-pairing._tcp.local.` | Phone is waiting to be paired (QR scan or pairing code) |
-| `_adb-tls-connect._tcp.local.` | Phone is already paired and advertising its connection port |
+| `_adb-tls-connect._tcp.local.` | Ready: Wireless debugging is on; pairing with this PC is unknown |
 
-The connect service appearing means pairing is no longer needed — watch
-mode uses this to reconnect silently instead of showing a QR code again.
+When the connect service appears, watch mode tries to connect without
+pairing first. If that fails, the next cycle offers pairing (unless
+`--skip-pair` is set).
 
 ## Pairing flow (QR → manual)
 
@@ -134,7 +145,9 @@ mode uses this to reconnect silently instead of showing a QR code again.
    credentials, renders the `WIFI:T:ADB;...` QR at t≈0, and starts a
    background listener — lyto-style, nothing is discovered first. The
    listener browses one silent tick at a time (`SCAN_TICK`, 2s — its
-   cadence, never printed to the user) for as long as the session lives,
+   cadence, never printed to the user) for as long as the session lives.
+   It accepts only services named after this QR's own credentials and tries
+   each pairing port once, so other phones' pairing screens are ignored. It
    **pairs every scan itself** (runs `adb pair`, resolves that phone's
    connect port, `adb connect`s it, reads its identity), then queues
    the outcome as an `events` payload (`scanned` with
@@ -152,7 +165,8 @@ mode uses this to reconnect silently instead of showing a QR code again.
        so a second pair would fail against a closed port. A scan of a
        *different* phone than selected wins — it becomes the
        connection target.
-     - **scan-failed** — prints `Pairing failed for <ip> — scan again`
+     - **scan-failed** — prints `Pairing failed: <reason>` when available,
+       otherwise `Pairing failed for <ip> — scan again`,
        and the wait continues (the listener is still serving scans).
      - **manual** — user pressed Enter.
      Events are consumed **once**: a wait whose queue is empty blocks
@@ -162,9 +176,7 @@ mode uses this to reconnect silently instead of showing a QR code again.
      `_absorb_scanned`) and the selector's idle-tick absorb serve their
      own sites from the same payloads.
    The foreground wait is timerless — no countdown, no window, no
-   timeout text. Already-paired devices never reach it
-   (`connect_single_device(paired=True)` skips the whole pairing
-   branch).
+   timeout text. A successful quiet connection skips this wait.
 3. Manual mode prompts for the 6-digit code and pairing port from the phone.
 4. The session lives for the **whole run**, not one target: each queued
    scan serves exactly ONE waiting site; `done` and `result` record
@@ -172,7 +184,8 @@ mode uses this to reconnect silently instead of showing a QR code again.
    queue their own events but never overwrite it), so one QR serves
    every waiting site — discovery, the prompts, the selector, the batch
    loop. There is no `consumed` flag and no stale QR to replace.
-   `stop()` ends the listener within the current browse tick.
+   `stop()` wakes the browser and waits for cancellation before closing
+   zeroconf. In-flight adb work can outlast the browse tick.
 
 **QR inside the selector:** with multiple devices, the session's QR
 payload is redrawn CENTERED above the device list — ASCII lines only,
@@ -216,7 +229,7 @@ Per-device state tracked from mDNS events:
 
 | State | Meaning | Watch does |
 |-------|---------|------------|
-| `True` | connect service advertised → already paired | reconnect silently (skip pairing) |
+| `True` | connect service advertised → Ready | try a silent reconnect first |
 | `"pair"` | only pairing service advertised | run the full pair flow |
 | `False` | services removed → phone gone / wireless debugging off | skip until it returns |
 | *never seen* | listener missed it | reconnect using your `--skip-pair` setting |
@@ -230,7 +243,7 @@ Per-device state tracked from mDNS events:
 - Watch code unpacks discovery records **leniently** — the rescan reads
   only the ip slot, extra slots are ignored — so the 7-tuple shape (and
   any future slots) pass through without changes.
-- A silent (already-paired) reconnect attempt that fails downgrades the
+- A silent reconnect attempt that fails downgrades the
   state to `"pair"`, so the next cycle offers the pairing flow.
 - Ctrl+C exits cleanly (browsers cancelled, zeroconf closed).
 
@@ -254,11 +267,13 @@ redraw — see "QR inside the selector" above.
 
 ## Port scanning
 
-Used when mDNS doesn't reveal a connection port:
+Used when mDNS doesn't reveal a working connection port. It needs a dotted
+IPv4 address; hostnames are not scanned.
 
-1. **Coarse** — common ports (5555, 5556) plus 30000–48000 sampled every
-   100th port, 20 parallel workers, bounded by the scan timeout.
-2. **Fine** — if the coarse hit was outside the common ports, rescan
-   ±50 around it with 10 workers (5s bound).
-3. The first successful `adb connect` wins; a failed fine scan falls back
-   to the coarse result.
+1. Probe 5555 and 5556 in order, then check `adb mdns services` for
+   the target IP before starting the sweep.
+2. Sweep 32768–60999 in nonblocking batches, sized to the descriptor
+   limit (up to 480 sockets). Each batch waits up to 125 ms for replies.
+3. Verify candidates with `adb connect`. Stop on the first success,
+   when all probes finish, or at the shared deadline (up to 15 seconds).
+   A slow network or tight descriptor limit can leave ports untested.

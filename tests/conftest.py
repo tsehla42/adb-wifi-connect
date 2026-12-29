@@ -14,14 +14,18 @@ from unittest.mock import patch
 import pytest
 
 
-def _silent_tick(types, timeout, on_info, grace=None):
+def _silent_tick(types, timeout, on_info, grace=None, zc=None, stop_event=None):
     """Empty browse tick: block like the real thing, find nothing."""
-    time.sleep(timeout)
+    if stop_event is None:
+        time.sleep(timeout)
+    else:
+        stop_event.wait(timeout)
 
 
 @pytest.fixture(scope="session", autouse=True)
 def guard_flow_browse():
-    with patch("adb_wifi_connect.flow._browse", side_effect=_silent_tick):
+    with patch("adb_wifi_connect.flow.Zeroconf"), \
+         patch("adb_wifi_connect.flow._browse", side_effect=_silent_tick):
         yield
 
 

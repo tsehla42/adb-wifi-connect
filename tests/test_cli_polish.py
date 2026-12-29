@@ -93,13 +93,151 @@ def test_main_keyboard_interrupt_in_selection_phase_guard(capsys):
 
 # --- single-device output: result printed exactly once ---
 
+def test_ip_unreachable_exits_one(capsys):
+    from adb_wifi_connect.cli import run
+    with patch('sys.argv', ['awc', '--ip', '1.2.3.4']), \
+         patch('adb_wifi_connect.cli.connect', return_value=None), \
+         pytest.raises(SystemExit) as exc:
+        run()
+    assert exc.value.code == 1
+    out, err = capsys.readouterr()
+    assert "Failed to connect to 1.2.3.4" in out
+    assert "Connected:" not in out + err
+    assert "None" not in out + err
+
+
+def test_ip_qr_retarget_failure_reports_scanned_address(capsys):
+    from adb_wifi_connect.cli import run
+    scan = {"ip": "1.2.3.5", "port": 41234, "short": "PHONE"}
+    with patch('sys.argv', ['awc', '--ip', '1.2.3.4', '--port', '43210']), \
+         patch('sys.stdin.isatty', return_value=True), \
+         patch('adb_wifi_connect.flow.is_device_connected', return_value=None), \
+         patch('adb_wifi_connect.flow.start_pairing_session'), \
+         patch('adb_wifi_connect.flow.wait_for_scanned_event', return_value=scan), \
+         patch('adb_wifi_connect.flow.adb.connected_serials', return_value=[]), \
+         patch('adb_wifi_connect.flow.connect_with_retries', return_value=False) as attempt, \
+         pytest.raises(SystemExit) as exc:
+        run()
+    assert exc.value.code == 1
+    assert attempt.call_args.args == ("1.2.3.5", 41234)
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1] == "Failed to connect to 1.2.3.5:41234"
+    assert "Failed to connect to 1.2.3.4" not in out
+
+
+def test_ip_with_port_refused_preserves_reason_and_one_summary(capsys):
+    from adb_wifi_connect.cli import run
+    refused = MagicMock(stdout="", stderr="Connection refused", returncode=1)
+    with patch('sys.argv', ['awc', '--ip', '1.2.3.4', '--port', '43210', '--skip-pair']), \
+         patch('adb_wifi_connect.flow.is_device_connected', return_value=None), \
+         patch('adb_wifi_connect.adb.subprocess.run', return_value=refused), \
+         patch('adb_wifi_connect.adb.time.sleep'), \
+         pytest.raises(SystemExit) as exc:
+        run()
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert "Connection refused" in out
+    assert out.count("Failed to connect to 1.2.3.4:43210") == 1
+
+
+def test_all_single_serves_scan_during_connect(capsys):
+    from adb_wifi_connect.cli import main
+    session = MagicMock(events=queue.Queue())
+
+    def connect(ip, **kwargs):
+        session.events.put({"kind": "scanned", "ip": "1.2.3.5",
+                            "port": 43210, "target": "1.2.3.5:43210"})
+        return "1.2.3.4:5555"
+
+    with patch('sys.argv', ['awc', '--all', '--on-connect', 'hook']), \
+         patch('sys.stdin.isatty', return_value=True), \
+         patch('adb_wifi_connect.cli.adb.warm_adb'), \
+         patch('adb_wifi_connect.cli.start_pairing_session', return_value=session), \
+         patch('adb_wifi_connect.cli.discover_all_phones',
+               return_value=[("1.2.3.4", "X", False)]), \
+         patch('adb_wifi_connect.cli.connect_single_device', side_effect=connect), \
+         patch('adb_wifi_connect.cli.adb.read_identity', return_value=None), \
+         patch('adb_wifi_connect.cli.adb.is_device_connected', return_value=True), \
+         patch('adb_wifi_connect.cli.adb.run_on_connect') as hook:
+        assert main() == "1.2.3.4:5555"
+    assert capsys.readouterr().out.count("Connected: 1.2.3.5:43210") == 1
+    hook.assert_called_once_with("hook", "1.2.3.5:43210")
+
+
+@pytest.mark.parametrize("extra", [[], ["--wait"]], ids=["all", "all-wait"])
+def test_all_single_disconnected_tty_skips_confirmation(capsys, extra):
+    from adb_wifi_connect.cli import main
+    with patch('sys.argv', ['awc', '--all', *extra]), \
+         patch('sys.stdin.isatty', return_value=True), \
+         patch('adb_wifi_connect.cli.adb.warm_adb'), \
+         patch('adb_wifi_connect.cli.start_pairing_session', return_value=None), \
+         patch('adb_wifi_connect.cli.discover_all_phones',
+               return_value=[("1.2.3.4", "X", False)]), \
+         patch('adb_wifi_connect.cli.poll_stdin', side_effect=AssertionError("waited for Enter")), \
+         patch('adb_wifi_connect.cli.connect_single_device',
+               return_value="1.2.3.4:5555") as connect, \
+         patch('adb_wifi_connect.cli.adb.read_identity', return_value=None):
+        assert main() == "1.2.3.4:5555"
+    connect.assert_called_once()
+    assert connect.call_args.args == ("1.2.3.4",)
+    assert "Press Enter" not in capsys.readouterr().out
+
+
+def test_all_single_connected_failure_exits_without_retry(capsys):
+    from adb_wifi_connect.cli import run
+    with patch('sys.argv', ['awc', '--all']), \
+         patch('sys.stdin.isatty', return_value=True), \
+         patch('adb_wifi_connect.cli.adb.warm_adb'), \
+         patch('adb_wifi_connect.cli.start_pairing_session', return_value=None), \
+         patch('adb_wifi_connect.cli.discover_all_phones',
+               return_value=[("1.2.3.4", "X", True)]), \
+         patch('adb_wifi_connect.cli.enrich_devices', side_effect=lambda rows: rows), \
+         patch('adb_wifi_connect.cli.poll_stdin', side_effect=AssertionError("waited for Enter")), \
+         patch('adb_wifi_connect.cli.connect_single_device', return_value=None) as connect, \
+         pytest.raises(SystemExit) as exc:
+        run()
+    assert exc.value.code == 1
+    connect.assert_called_once()
+    out = capsys.readouterr().out
+    assert "Failed to connect to 1.2.3.4" in out
+    assert "press enter" not in out.lower()
+
+
+def test_port_requires_target_before_discovery(capsys):
+    from adb_wifi_connect.cli import run
+    with patch('sys.argv', ['awc', '--port', '5555']), \
+         patch('sys.stdin.isatty', return_value=False), \
+         patch('adb_wifi_connect.cli.adb.warm_adb') as warm, \
+         patch('adb_wifi_connect.cli.discover_all_phones', return_value=[]) as discover, \
+         patch('adb_wifi_connect.cli.connect_single_device') as connect, \
+         pytest.raises(SystemExit) as exc:
+        run()
+    assert exc.value.code == 2
+    out, err = capsys.readouterr()
+    assert not out
+    assert "error: --port requires --ip or --direct" in err
+    warm.assert_not_called()
+    discover.assert_not_called()
+    connect.assert_not_called()
+
+
+def test_ip_with_port_connects(capsys):
+    from adb_wifi_connect.cli import run
+    with patch('sys.argv', ['awc', '--ip', '1.2.3.4', '--port', '43210']), \
+         patch('adb_wifi_connect.cli.connect', return_value="1.2.3.4:43210") as connect:
+        assert run() is None
+    assert connect.call_args.kwargs["port"] == 43210
+    assert "Connected: 1.2.3.4:43210" in capsys.readouterr().out
+
+
 def test_single_device_output_contains_result_once(capsys):
     with patch('adb_wifi_connect.cli.connect',
                return_value="1.2.3.4:5555"), \
          patch('sys.argv', ['awc', '--ip', '1.2.3.4']):
-        from adb_wifi_connect.cli import main
-        main()
+        from adb_wifi_connect.cli import run
+        assert run() is None
     out = capsys.readouterr().out
+    assert "Connected: 1.2.3.4:5555" in out
     assert out.count("1.2.3.4:5555") == 1, f"expected 1 occurrence, got:\n{out}"
 
 
@@ -552,6 +690,6 @@ def test_device_list_status_priority(capsys):
     # mDNS short name is no longer in the row (it moved to -v)
     assert "A (1.2.3.4)" not in out
     assert "  1. 1.2.3.4   Connected" in out
-    assert "  2. 1.2.3.5   Paired" in out
+    assert "  2. 1.2.3.5   Ready" in out
     assert "  3. 1.2.3.6   Unpaired" in out
     assert "  4. 1.2.3.7   Not connected" in out  # unknown stays generic

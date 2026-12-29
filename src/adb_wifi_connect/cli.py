@@ -10,7 +10,7 @@ from .flow import (connect, connect_single_device, start_pairing_session,
                    direct_connect, enrich_devices, describe_serials)
 from .mdns import discover_all_phones
 from .ui import (select_devices, _print_device_list, format_label, _status,
-                 format_row, poll_stdin)
+                 format_row, poll_stdin, _scan_failure)
 from .watch import watch_loop
 
 log = logging.getLogger(__name__)
@@ -51,7 +51,7 @@ def _drain_scan_events(session):
         if kind == "scanned":
             scanned.append(event)
         elif kind == "scan-failed":
-            print(f"  Pairing failed for {event.get('ip')} — scan again")
+            print(_scan_failure(event))
 
 
 def _record_identity(rec):
@@ -139,11 +139,6 @@ def _absorb_scanned(session, devices, selected):
             selected.append(idx)
 
 
-def _record_paired(rec):
-    """paired flag of a discovery record (legacy 3-tuples carry none)."""
-    return bool(rec[3]) if len(rec) > 3 else False
-
-
 def _record_port(rec):
     """Connection-port slot of a discovery record (3-tuples: None)."""
     return rec[4] if len(rec) > 4 else None
@@ -183,7 +178,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=_CLI_EPILOG)
     parser.add_argument("--ip", default=None, help="Device IP address (auto-discovered if omitted)")
-    parser.add_argument("--port", type=int, help="Connection port (skip prompt)")
+    parser.add_argument("--port", type=int, help="Connection port (requires --ip or --direct)")
     parser.add_argument("--direct", nargs="*", metavar="IP[:PORT] [CODE]",
                         default=None,
                         help="Connect by address without discovery/QR "
@@ -192,9 +187,8 @@ def main():
     parser.add_argument("--skip-pair", action="store_true", help="Skip pairing (already paired)")
     parser.add_argument("--manual", action="store_true", help="Force manual pairing mode")
     parser.add_argument("--wait", action="store_true",
-                        help="Keep the single-device prompt (linger with "
-                             "the QR to pair another phone) instead of "
-                             "connecting immediately")
+                        help="Keep the Enter prompt even for a single "
+                             "Connected phone (linger with the QR to pair another phone)")
     parser.add_argument("--all", action="store_true", help="Connect to all discovered devices")
     parser.add_argument("-l", "--list", action="store_true",
                         help="List discovered devices and exit")
@@ -227,6 +221,8 @@ def main():
 
     if args.ip and args.direct is not None:
         parser.error("--direct and --ip are mutually exclusive")
+    if args.port is not None and not args.ip and args.direct is None:
+        parser.error("--port requires --ip or --direct")
 
     ckw = dict(skip_pair=args.skip_pair, manual=args.manual, qr_mode=args.qr,
                on_connect=args.on_connect)
@@ -273,8 +269,17 @@ def main():
     if args.ip:
         if args.watch:
             return watch_loop([args.ip], **ckw)
-        result = _guarded(lambda: connect(ip=args.ip, port=args.port, **ckw))
+        ip, port = args.ip, args.port
 
+        def retarget(scanned_ip, scanned_port):
+            nonlocal ip, port
+            ip, port = scanned_ip, scanned_port
+
+        result = _guarded(lambda: connect(ip=ip, port=port, on_retarget=retarget, **ckw))
+        if not result:
+            target = ip if port is None else f"{ip}:{port}"
+            print(f"\nFailed to connect to {target}")
+            sys.exit(1)
         print(f"\nConnected: {result}")
         return result
 
@@ -285,16 +290,27 @@ def main():
                and sys.stdin.isatty())
     session = start_pairing_session(
         args.qr, title="\n  QR CODE PAIRING") if want_qr else None
+    try:
+        return _discover_and_connect(args, ckw, session)
+    finally:
+        if session is not None:
+            session.stop()
+
+
+def _discover_and_connect(args, ckw, session):
     adb.warm_adb()
 
     # Multi-device mode: discover all devices
     print("  Discovering devices...")
     devices = discover_all_phones(timeout=10)
 
-    # Best-effort names for every consumer below (--list, selector,
-    # headers): enrich right after discovery, before any routing
-    if devices:
-        devices = enrich_devices(devices)
+    # Enrichment can dial an advertised port. Only look up names for
+    # connected phones before the user has chosen a target.
+    live = [i for i, rec in enumerate(devices) if rec[2]]
+    if live:
+        enriched = enrich_devices([devices[i] for i in live])
+        for i, rec in zip(live, enriched):
+            devices[i] = rec
 
     is_tty = sys.stdin.isatty()
 
@@ -332,9 +348,8 @@ def main():
         _print_device_list(devices, verbose=args.verbose)
         return []
 
-    # Single device found: one status block, then connect. A TTY gets
-    # the Enter-to-connect prompt (draining scans while it waits); a
-    # pipe has no Enter to give, so it connects straight away.
+    # A TTY can confirm a new target at the prompt. With piped stdin,
+    # require an explicit action before connecting a disconnected phone.
     if len(devices) == 1:
         rec = devices[0]
         ip = rec[0]
@@ -342,13 +357,17 @@ def main():
         print(f"    {format_label(rec)}   {_status(rec)}")
         if args.watch:
             return watch_loop([ip], **ckw)
-        if is_tty:
+        if not is_tty and not rec[2] and not args.all:
+            print(f"  Run awc --ip {ip} --skip-pair to connect, or use --all to "
+                  "connect all discovered devices.")
+            sys.exit(1)
+        if is_tty and not args.all:
             qr_clause = (" · scan the QR to pair another phone"
                          if session is not None else "")
-            if not args.wait and (rec[2] or _record_paired(rec)):
-                # Eager: one ready phone — connect now, no prompt.
+            if not args.wait and rec[2]:
+                # Only a live adb transport justifies skipping the prompt.
                 result = _guarded(lambda: connect_single_device(
-                    ip, session=session, paired=_record_paired(rec),
+                    ip, session=session, paired=rec[2],
                     short_name=rec[1], connect_port=_record_port(rec),
                     **ckw))
                 if result:
@@ -367,8 +386,16 @@ def main():
                     _discard_stdin_line()
                     break
         result = _guarded(lambda: connect_single_device(
-            ip, session=session, paired=_record_paired(rec),
+            ip, session=session, paired=rec[2],
             short_name=rec[1], connect_port=_record_port(rec), **ckw))
+
+        if args.all and session is not None:
+            # Other phones may have scanned while the single connect ran.
+            served = {result.rsplit(":", 1)[0]} if result else set()
+            for event in _drain_scan_events(session):
+                if event["ip"] not in served and _finish_scanned(
+                        event, ckw["on_connect"], "  Connected: {target}"):
+                    served.add(event["ip"])
 
         if result:
             print(f"\nConnected: "
@@ -389,13 +416,13 @@ def main():
             qr_text=(session.qr_data if session else None),
             session=session))
 
-    # A scan that landed while the selector was open: its record joins
-    # the run (force-checked) instead of vanishing behind the UI
-    _absorb_scanned(session, devices, selected)
-
     if not selected:
         print("\n  No devices selected.")
         sys.exit(0)
+
+    # A queued scan may extend a confirmed selection, never revive a
+    # cancelled one and turn it into a request to disconnect live phones.
+    _absorb_scanned(session, devices, selected)
 
     # Desired-state selection: discovered but unchecked devices that are
     # currently connected get disconnected (applies to --watch too) —
@@ -428,7 +455,7 @@ def main():
         rec = devices[idx]
         ip, name, connected = rec[:3]
         result = _guarded(lambda: connect_single_device(
-            ip, session=session, paired=_record_paired(rec),
+            ip, session=session, paired=connected,
             short_name=rec[1], connect_port=_record_port(rec),
             quiet=True, **ckw))
 

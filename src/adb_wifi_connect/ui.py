@@ -79,13 +79,19 @@ def select_devices(devices, is_tty=False, qr_text=None, session=None):
         return _run_noninteractive_selection(devices)
 
 
+def _scan_failure(event, retry="scan again"):
+    if event.get("reason"):
+        return f"  Pairing failed: {event['reason']}"
+    return f"  Pairing failed for {event.get('ip')} — {retry}"
+
+
 def _status(rec):
-    """Status text for a device record: Connected > Paired > Unpaired.
+    """Status text for a device record: Connected > Ready > Unpaired.
     Legacy 3-tuples (no paired flag) stay generic."""
     if rec[2]:
         return "Connected"
     if len(rec) > 3:
-        return "Paired" if rec[3] else "Unpaired"
+        return "Ready" if rec[3] else "Unpaired"
     return "Not connected"
 
 
@@ -193,26 +199,31 @@ def _print_device_list(devices, verbose=False):
 
 
 def _run_noninteractive_selection(devices):
-    """Non-interactive selection: parse comma-separated numbers."""
+    """Add numbered rows to the current connections."""
     _print_device_list(devices)
-    print(f"\n  Enter device numbers to connect (comma-separated, or 'all'): ", end="")
+    connected = {i for i, rec in enumerate(devices) if rec[2]}
+    if connected:
+        print("\n  Connected devices stay selected. Press Enter to keep them.")
+    print("  Enter device numbers to add (comma-separated, or 'all'): ", end="")
     try:
         choice = input().strip().lower()
-    except (EOFError, KeyboardInterrupt):
+    except EOFError:
         print()
         return []
 
     if choice == 'all':
         return list(range(len(devices)))
 
-    selected = []
+    selected = set()
     for part in choice.split(','):
         part = part.strip()
         if part.isdigit():
             idx = int(part) - 1
             if 0 <= idx < len(devices):
-                selected.append(idx)
-    return sorted(set(selected))
+                selected.add(idx)
+    if choice and not selected:
+        return []  # invalid input still cancels
+    return sorted(connected | selected)
 
 
 def _run_interactive_selection(devices, qr_text=None, session=None):
@@ -301,7 +312,7 @@ def _curses_selection(devices, qr_text=None, session=None):
         for row in rows:
             stdscr.addstr(row)
         if status:
-            stdscr.addstr(status + "\n")
+            stdscr.addstr(status[:size.columns - 1] + "\n")
         stdscr.addstr("\n  ↑/↓ move · Space toggle · Enter connect · scan the QR to add · Ctrl+C quit\n")
         stdscr.refresh()
 
@@ -333,7 +344,7 @@ def _curses_selection(devices, qr_text=None, session=None):
                 selected.add(idx)
                 return True
             if kind == "scan-failed":
-                status = f"  Pairing failed for {event.get('ip')} — try again"
+                status = " ".join(_scan_failure(event, "try again").splitlines())
 
     def main(stdscr):
         nonlocal cursor, status
